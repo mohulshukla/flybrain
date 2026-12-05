@@ -18,10 +18,17 @@ DEFAULT STORY (--story walk, run_walk):
 
 WHO MOVES THE DOG: every motor command (forward / left / right / stop) in every room and test comes from
 brain_loop, i.e. from the brain's values of the parts the camera sees in the left / centre / right thirds
-(turn to the best third, forward when the centre is best, search-turn in place when nothing is valued,
-nose-forward/stand/turn-away after arriving). No waypoints, no scripted approach, no use of object
-positions in the loop. Scripted: only where the dog is put down and which objects are in the room.
+(turn to the best third, forward when the centre is best; when nothing is valued either a search-turn in
+place (search="turn") or a brain-weighted random walk (search="explore"); nose-forward/stand/turn-away
+after arriving). No waypoints, no scripted approach, no use of object positions in the loop.
+FIXED BODY REFLEXES (they move the dog without a brain command, as a real animal's would): the touch /
+arrival sequence (a few steps forward, stand, turn away, walk off after eating), the bite, the climb onto
+a container's rim (see CLIMB), and, in explore mode, the turn away after a bump. The brain decides only
+where to walk; the reflexes are the same in every run and both twins. Scripted: only where the dog is put down and which objects are in the room.
 Ground truth is used only inside SimBody (walls, collisions, eating fruit) and for scoring/replay.
+SUGAR: on an eating tick the sugar is paired ONLY with the view of the part at the mouth (mouth_part:
+chosen by image geometry, the innermost part straight ahead); the other parts in view are glanced at
+first, without sugar. So non-food never receives sugar: any value it has, the brain gave it.
 Runs where the dog never finds the target are counted as failures ("neither").
 
 WALK EVENTS (on_event(dict) of run_walk; for the 3D page). Coordinates: metres, sim frame (room centred
@@ -41,7 +48,8 @@ on (0, 0), dog heading in radians CCW from +x); rooms.json frame = sim + ROOM_OF
   {"kind": "eat", "stage", "food", "from" (container or None), "sugar" (0 in strict), "pose"}
                                                              the dog ate a fruit (it disappears)
   {"kind": "climb", "stage" (or test name), "container", "fruit" (None = empty), "pose"}   climb starts
-CLIMB: arriving at the rim of a bowl or cup (within r + 0.11 m, facing it) makes the BODY climb onto the
+CLIMB: arriving at the rim of a bowl or cup (centre distance < r + DOG_R + 0.08 = r + 0.14 m, facing it
+within 1 rad) makes the BODY climb onto the
 rim for SimBody.CLIMB_TICKS=6 ticks (pose moves onto the rim, motor commands ignored, tick events carry
 act="climb"); on tick 3 any fruit inside is eaten (sugar in natural) and disappears; then the dog steps
 back off. An empty container gives nothing. Fruit inside a container can only be eaten by climbing.
@@ -182,6 +190,17 @@ class LoopParams:
     stall_rel: float = 0.04     # "not growing": every third's fill changed by less than this (relative)
     wander: bool = False        # optional: random short walks instead of pure search turns
     wander_p: float = 0.15      # per search tick, chance to start a short random walk
+    # what to do when nothing is valued (no part above the floor):
+    #   "turn"    search-turn in place (search_dir)
+    #   "explore" correlated random walk weighted by the brain: every explore_hold ticks pick left /
+    #             forward / right from softmax(explore_gain * [L, C, R] value / floor + forward bias +
+    #             momentum on the last choice); sub-threshold values bias it. A bump (body.bumped, if the
+    #             body has it) turns it away by 60-120 deg. No positions are used.
+    search: str = "turn"
+    explore_gain: float = 3.0   # logit per floor-unit of value (a third at the floor gets +3)
+    explore_fwd: float = 1.0    # forward bias (logit)
+    explore_mom: float = 1.5    # momentum: logit bonus for repeating the last explore choice
+    explore_hold: int = 3       # ticks each explore choice is kept
 
 
 @dataclass
@@ -195,6 +214,17 @@ class LoopStats:
     dop_innate: float = 0.0     # sum of positive "from us" dopamine
     dop_self: float = 0.0       # sum of positive "from itself" dopamine
     vmax: float = 0.0           # largest value the brain has predicted for any view so far (loop memory)
+
+
+def mouth_part(parts, width):
+    """The part being eaten, chosen by image geometry only (not by name): among the parts whose column
+    span covers the image centre (straight ahead of the mouth), the smallest one (the innermost of nested
+    things, e.g. the fruit inside the bowl); if none covers the centre, the part whose centre is nearest."""
+    c = (width - 1) / 2
+    cover = [pp for pp in parts if pp["x0"] <= c <= pp["x1"]]
+    if cover:
+        return min(cover, key=lambda pp: pp["size"])
+    return min(parts, key=lambda pp: abs(pp["cx"] - 0.5))  # cx is a fraction of the width
 
 
 def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, learn=True, sugar=1.0,
@@ -219,6 +249,8 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
     ior = []                     # [(histogram, expiry tick)] views recently arrived at
 
     search = p.search_dir if p.search_dir != "random" else ("left" if rng.random() < 0.5 else "right")
+    ex_cmd, ex_hold, bumped, src = "forward", 0, False, None
+    EX_CMDS = ("left", "forward", "right")
 
     def turn_cmd():
         if p.leave_dir == "search":
@@ -254,6 +286,7 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
             # all views (the three thirds, or the parts vision found) go to brain.see(): things in
             # view TOGETHER teach each other (glances a -> b -> a); see() skips empty frames and ends
             # the episode itself after `lost_ticks` empty frames in a row.
+            mouth = mouth_part(parts, img.shape[1]) if (su > 0 and parts) else None
             if parts is not None and p.see_scope == "attended" and parts:
                 grp = attended_group(parts, brain, p.group_gap)
                 views = [pp["x"] for pp in grp]
@@ -271,7 +304,14 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
                 due = (sig != last_x) if p.learn_on == "change" else (seen_n - 1) % p.learn_every == 0
                 if su > 0 or due:
                     last_x = sig
-                    outs = brain.see(nonempty, sugar=su, rng=rng, patience=p.lost_ticks)
+                    if mouth is not None:
+                        # eating: sugar goes ONLY with the eaten thing's own view (the part at the mouth);
+                        # the rest of the attended group is glanced at first, without sugar
+                        rest = [f for f in nonempty if f is not mouth["x"]]
+                        outs = brain.see(rest, sugar=0.0, rng=rng, patience=p.lost_ticks) if rest else []
+                        outs = outs + [brain.step(mouth["x"], sugar=su)]
+                    else:
+                        outs = brain.see(nonempty, sugar=su, rng=rng, patience=p.lost_ticks)
                     if outs:
                         r = outs[-1]
                         st.steps += len(outs)
@@ -325,15 +365,17 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
                 return [feats[i]] if feats[i].sum() > 0 else []
             return [pp["x"] for pp in parts if pp["thirds"][i]]
 
+        probs = None
         if ate:
             bout, hard = arrive(t, here(1) or [x], True), True
         elif bout and not hard and valued:
             bout = []  # a turn-away or random walk is interrupted by anything valued
         if bout:
-            cmd = bout.pop(0)
+            cmd, src = bout.pop(0), "bout"
             if not bout:
                 hard = False
         elif valued:
+            src = "steer"
             share = 1.0 if parts is not None else feats[best].max()  # parts: nested things count as one
             if fills[best] * share > p.stop_frac:
                 bout, hard = ["forward"] * p.touch_ticks + arrive(t, here(best), False), True
@@ -348,16 +390,36 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
                         cmd = bout.pop(0)
             else:
                 cmd = "left" if best == 0 else "right"
+        elif p.search == "explore":
+            if bumped and src in ("explore", "bump"):  # walked into something: turn away 60-120 deg
+                tc = "left" if rng.random() < 0.5 else "right"
+                bout, hard = [tc] * int(rng.integers(6, 13)), True
+                cmd, src, ex_hold = bout.pop(0), "bump", 0
+            elif ex_hold > 0:
+                cmd, src = ex_cmd, "explore"
+                ex_hold -= 1
+            else:
+                thr = max(p.floor, p.rel_floor * st.vmax)
+                lg = p.explore_gain * np.maximum(np.asarray(vals, float), 0.0) / thr
+                lg[1] += p.explore_fwd
+                lg[EX_CMDS.index(ex_cmd)] += p.explore_mom
+                pr = np.exp(lg - lg.max())
+                pr /= pr.sum()
+                probs = [round(float(q), 3) for q in pr]
+                ex_cmd = EX_CMDS[int(rng.choice(3, p=pr))]
+                ex_hold = p.explore_hold - 1
+                cmd, src = ex_cmd, "explore"
         else:
-            cmd = search
+            cmd, src = search, "search"
             if p.wander and rng.random() < p.wander_p:
                 bout, hard = ["forward"] * int(rng.integers(4, 15)), False
                 cmd = bout.pop(0)
         if cmd != "forward":
             fwd_fills = []
         body.send(cmd)
+        bumped = bool(getattr(body, "bumped", False))  # optional body sensor (SimBody: a blocked step)
         emit({"kind": "tick", "img": img, "cmd": cmd, "vals": vals, "ate": ate, "sugar": su,
-              "step": r, "learned": r is not None, "dop": dop, "parts": parts})
+              "step": r, "learned": r is not None, "dop": dop, "parts": parts, "src": src, "probs": probs})
         if stop_when is not None and stop_when():
             break
     return st
@@ -405,6 +467,7 @@ class SimBody(Body):
         # be eaten this way. act / act_info describe the current tick for the replay / 3D page.
         self.climb, self.climbing, self.climb_armed = climb, None, True
         self.act, self.act_info, self.on_climb = None, None, None  # on_climb(container, fruit or None)
+        self.bumped = False  # the last send() was blocked (wall / object): a bump sensor
 
     # ---- the experimenter (not the loop): rearrange the arena and put the dog down
     def setup(self, objects, pose, pose_noise=(0.05, 0.15)):
@@ -430,6 +493,7 @@ class SimBody(Body):
     def send(self, cmd):
         if cmd not in CMDS:
             raise ValueError(cmd)
+        self.bumped = False
         if self.climbing is not None:  # on the rim: the body is busy
             return
         u = self.rng.random()
@@ -458,7 +522,7 @@ class SimBody(Body):
                     continue
                 d = np.hypot(o.x - a.x, o.y - a.y)
                 bearing = (np.arctan2(o.y - a.y, o.x - a.x) - a.heading + np.pi) % (2 * np.pi) - np.pi
-                if d < o.r + self.DOG_R + 0.05 and abs(bearing) < 1.0:
+                if d < o.r + self.DOG_R + 0.08 and abs(bearing) < 1.0:
                     inside = [f for f in a.objects if f.name in self.foods and self._inside(f) is o]
                     u = np.array([a.x - o.x, a.y - o.y]) / max(d, 1e-9)
                     c = self.climbing = {"c": o, "t": 0, "food": inside[0] if inside else None,
@@ -535,6 +599,7 @@ class SimBody(Body):
             if not (self.climb and o.name in self.FLAT))
         if blocked:
             a.x, a.y = x0, y0
+            self.bumped = True
 
     def dist(self, name):
         o = next((o for o in self.arena.objects if o.name == name), None)
@@ -1273,10 +1338,30 @@ WALK_TESTS = (  # name, target group, other group (each group = nested names, co
     ("apple_vs_cup", ("apple",), ("cup",)),               # food it has eaten: the feedback-cut twin should pass too
 )
 TEST_ROOM = "patio"
+POS_CONTROLS = ("apple_vs_cup",)  # food it has eaten: both twins should pass
+NEG_CONTROLS = ("box_vs_cup",)    # neither was ever with anything valued: should approach neither
 WALK_TITLES = {"train": "Reward training: apple photos + sugar", "check": "Kitchen: does it walk to an apple?",
                **{k: f"{v.get('room', k).replace('_', ' ').capitalize()}: {v['say']}" for k, v in JOURNEY.items()},
                **{t[0]: "Test (patio, learning off): " + t[0].replace("_", " ") for t in WALK_TESTS},
                "headline": "The test (new room, learning off): bowl with an orange vs a cup"}
+
+
+WALK_START = dict(dist=(1.0, 1.7), heading_off=(0.3, np.pi))  # put-down: distance to the room's main
+# group (m) and heading offset from facing it (rad, either side: up to 180 deg = facing away)
+
+
+def walk_start_pose(g, target, dist=WALK_START["dist"], heading_off=WALK_START["heading_off"]):
+    """Random put-down pose (sim frame) for a room whose main group is at `target` (rooms.json frame):
+    uniformly in the room's lower part, `dist` metres from the target, heading off by `heading_off` rad
+    to either side. g: numpy Generator. Shared with demo_live so both use the same (hard) setting."""
+    ox, oy = ROOM_OFFSET
+    tx, ty = target[0] - ox, target[1] - oy
+    while True:
+        x, y = g.uniform(-1.3, 1.3), g.uniform(-1.4, 0.3)
+        if dist[0] <= np.hypot(tx - x, ty - y) <= dist[1]:
+            break
+    h = np.arctan2(ty - y, tx - x) + g.choice([-1, 1]) * g.uniform(*heading_off)
+    return (x, y, h)
 
 
 def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism: Realism = DEFAULT,
@@ -1298,21 +1383,25 @@ def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism
     g = np.random.default_rng(3000 + seed)       # start poses, test sides (the experimenter)
     eaten = {}                                    # {stage: {fruit: count}}
 
+    def mark_found():
+        if cur.get("found", 0) is None:
+            cur["found"] = stats.ticks - cur["put_t0"]
+
     def on_eat(name):  # SimBody calls this just before ate() returns True (before any learning)
+        mark_found()
         st_ = cur["stage"]
         eaten.setdefault(st_, {}).setdefault(name, 0)
         eaten[st_][name] += 1
         if name == "orange" and "orange_value_before_first_bite" not in out:
             out["orange_value_before_first_bite"] = walk_value(brain, ro, "orange")
             out["orange_first_bite_stage"] = st_
-        if cur["test"]:  # eating a fruit in a test counts as reaching it (it can happen before the scoring radius)
-            cur["eat_pose"] = body.truth()[0]
         frm = body.act_info["from"] if body.act == "climb" else None
         emit({"kind": "eat", "stage": st_, "food": name, "from": frm, "sugar": give, "pose": body.truth()[0]})
     body.on_eat = on_eat
     climbs = {}                                   # {stage: {"full": n, "empty": n}}
 
     def on_climb(container, fruit):
+        mark_found()
         st_ = cur["test"] or cur["stage"]
         d = climbs.setdefault(st_, {"full": 0, "empty": 0, "empty_bowl": []})
         d["full" if fruit else "empty"] += 1
@@ -1325,7 +1414,7 @@ def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism
     rng = np.random.default_rng(seed + 31)        # the loop's own randomness
     stats = LoopStats()
     emit = on_event or (lambda e: None)
-    cur = {"stage": None, "test": None, "room": None, "eat_pose": None}
+    cur = {"stage": None, "test": None, "room": None}
     out = {"variant": variant, "seed": seed, "route": route, "values": {"start": walk_readout(brain, ro)},
            "sugar": {}, "tests": {}, "n_check": n_check}
     give = 1.0 if variant == "natural" else 0.0   # natural: eating any fruit gives sugar; strict: never
@@ -1365,14 +1454,8 @@ def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism
         emit({"kind": "putdown", "stage": stage, "room": room, "pose": body.truth()[0],
               "objects": body.truth_full()})
 
-    def start_near(target):  # random start 1.0-1.7 m from the target, heading off by 0.3-180 deg either way
-        tx, ty = target[0] - ox, target[1] - oy
-        while True:
-            x, y = g.uniform(-1.3, 1.3), g.uniform(-1.4, 0.3)
-            if 1.0 <= np.hypot(tx - x, ty - y) <= 1.7:
-                break
-        h = np.arctan2(ty - y, tx - x) + g.choice([-1, 1]) * g.uniform(0.3, np.pi)  # sometimes facing away
-        return (x, y, h)
+    def start_near(target):
+        return walk_start_pose(g, target)
 
     # ---- an apple on the kitchen floor, roughly ahead: does it walk to it?
     reached = 0
@@ -1393,8 +1476,11 @@ def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism
         main = rm["groups"][0]
         for _ in range(puts or rm["puts"]):
             put_down(key, rm.get("room", key), rm["groups"], start_near(main[1:]))
+            cur["put_t0"], cur["found"] = stats.ticks, None
             brain_loop(body, brain, walk_parts, int(rm["ticks"] * ticks_scale), on_event=ev, sugar=give, params=p,
                        rng=rng, stats=stats)
+            # ticks from put-down to the first bite or climb (None = never found anything to eat / climb)
+            out.setdefault("found", {}).setdefault(key, []).append(cur["found"])
         out["sugar"][key] = stats.sugar - s0
         out["values"][key] = walk_readout(brain, ro)
         emit({"kind": "values", "stage": key, "values": out["values"][key]})
@@ -1406,7 +1492,7 @@ def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism
         side = g.choice([-1, 1])
         pos_t = (side * g.uniform(0.35, 0.5), -oy + g.uniform(1.0, 1.4))
         pos_o = (-side * g.uniform(0.35, 0.5), -oy + g.uniform(1.0, 1.4))
-        cur["test"], cur["eat_pose"] = tname, None
+        cur["test"] = tname
         put_down(tname, TEST_ROOM, [(tgt, pos_t[0] + ox, pos_t[1] + oy), (oth, pos_o[0] + ox, pos_o[1] + oy)],
                  (0.0, -oy, np.pi / 2 + g.normal(0, 0.1)))
         first = {"hit": None}
@@ -1414,11 +1500,6 @@ def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism
         r_o = WALK[oth[0]][1] + SimBody.DOG_R + 0.08
 
         def check():
-            if cur["eat_pose"] is not None:  # ate a fruit: whichever group it was closer to
-                x, y, _ = cur["eat_pose"]
-                near_t = np.hypot(x - pos_t[0], y - pos_t[1]) <= np.hypot(x - pos_o[0], y - pos_o[1])
-                first["hit"] = "target" if near_t else "other"
-                return True
             x, y, _ = body.truth()[0]
             if np.hypot(x - pos_t[0], y - pos_t[1]) < r_t:
                 first["hit"] = "target"
@@ -1426,9 +1507,11 @@ def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism
                 first["hit"] = "other"
             return first["hit"] is not None
 
+        tk0 = stats.ticks
         brain_loop(body, brain, walk_parts, test_ticks, on_event=ev, learn=False, sugar=0.0, params=p,
                    rng=rng, stats=stats, stop_when=check)
-        res = {"first": first["hit"], "target": "+".join(tgt), "other": "+".join(oth), "side": int(side)}
+        res = {"first": first["hit"], "target": "+".join(tgt), "other": "+".join(oth), "side": int(side),
+               "ticks": stats.ticks - tk0}
         out["tests"][tname] = res
         emit({"kind": "test_result", "test": tname, **res})
         cur["test"] = None
@@ -1452,12 +1535,20 @@ def summarise_walk(label, runs, show_head=False):
     print(f"{'':<24}walked to the apple in the check {chk}/{n * runs[0]['n_check']} | sugar after training "
           f"{sug:.1f}/run | dopamine after training {100 * fr:.0f}% from itself | ticks "
           f"{np.mean([r['ticks'] for r in runs]):.0f}")
-    for k in runs[0]["tests"]:
+    kinds = {k: ("positive control" if k in POS_CONTROLS else "negative control" if k in NEG_CONTROLS else "test")
+             for k in runs[0]["tests"]}
+    passed = 0
+    for k in sorted(runs[0]["tests"], key=lambda k: ("test", "positive control", "negative control").index(kinds[k])):
         a = sum(r["tests"][k]["first"] == "target" for r in runs)
         b = sum(r["tests"][k]["first"] == "other" for r in runs)
         t0 = runs[0]["tests"][k]
-        print(f"{'':<24}test {k:<34} went to {t0['target']:<12} {a:>2}/{n}   to {t0['other']:<11} {b:>2}/{n}"
-              f"   neither {n - a - b:>2}/{n}")
+        if kinds[k] == "test":
+            passed += a
+        print(f"{'':<24}{kinds[k]:<17}{k:<34} went to {t0['target']:<12} {a:>2}/{n}   to {t0['other']:<11} "
+              f"{b:>2}/{n}   neither {n - a - b:>2}/{n}")
+    nt = sum(v == "test" for v in kinds.values())
+    print(f"{'':<24}tests (not controls) passed {passed}/{nt * n}. Two choices per test: chance is 50% of the "
+          f"runs that approach something; 'neither' counts as a fail. Negative control passes with 'neither'.")
 
 
 REPLAY_TESTS = ("headline",)  # the other tests are reported as numbers, not shown as demo steps
