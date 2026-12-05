@@ -8,7 +8,8 @@ differ. Failures are not hidden: if a test is failed the stream shows it.
 
     python3 demo_live.py                       # synthetic wiring, http://localhost:8792/
     python3 demo_live.py --real                # FlyWire v783 mushroom body (mb_wiring_flywire783.npz)
-    python3 demo_live.py --real --seed 42 --tps 12 --compare
+    python3 demo_live.py --real --seed 42 --tps 12 --compare          # loop-cut twin (= --compare cut)
+    python3 demo_live.py --real --compare mlp                         # standard network baseline in lockstep
     python3 demo_live.py --real --bench 300    # measure achievable ticks/sec (no server), then exit
 
     stdlib only (http.server, threading, json, zlib); numpy + scipy as the rest of the repo.
@@ -30,15 +31,25 @@ THE STORY (one run; roam_sim's walk story, driven tick by tick)
                      first room fixed, the rest shuffled per run. Each room = roam_sim.JOURNEY[key]:
                      `puts` put-downs of `ticks` ticks; the dog walks and learns continuously
                      (brain_loop, part vision walk_parts -> brain.see). Object clusters are jittered
-                     +-0.2 m and the room is mirrored left/right with p=0.5. Sugar only if --variant natural.
+                     +-0.2 m and the room is mirrored left/right with p=0.5.
+                     --variant natural (default): EATING fruit (roam_sim.WALK_FOODS: apple, orange) gives
+                     sugar and the fruit disappears until the next put-down; bowls/mats/cups never give sugar.
+                     --variant strict: no sugar at all after reward training.
     tests            roam_sim.WALK_TESTS in random order, room roam_sim.TEST_ROOM, learning OFF,
                      random sides; result = which group the dog reached first (or none in test_ticks).
+                     Nothing is eaten during tests (no sugar, fruit stays where it is).
+                     "headline" (bowl with an orange vs a cup) is THE test. Control tests
+                     (roam_sim.CONTROL_TESTS, default ("box_vs_cup",)) are reported apart, not in `passed`.
+                     With a comparison learner, after each test it walks the same test (same layout and
+                     put-down pose) on its own twin body, steered by ITS values (not streamed per tick:
+                     its path comes in the test_result mark).
     "done"           the run is over; the server idles until a restart (or --loop restarts it after 20 s).
 
 EVENTS (SSE; `event: <name>` + `data: <json>`; every payload has "run" = restart counter)
   hello   sent on connect and to everyone on every restart. Page: reset everything on hello.
     {run, seed, wiring: {source, P, K, M, D, beta, syn: {kc_pn, mbon_kc, dan_mbon, mbon_dan}},
-     variant, route: [room keys in the order of this run], names: [objects, the order of every "v"],
+     variant, compare: null|"cut"|"mlp"|"lineartd", compare_label: str|null,
+     control_tests: [test names reported apart], route: [room keys in the order of this run], names: [objects, the order of every "v"],
      catalogue: {name: {rgb: [r,g,b] 0..1, r: radius m}}, rooms: <rooms.json as loaded>,
      offset: [ox, oy] (sim = rooms.json - offset; ALL positions in the stream are rooms.json coords),
      titles: {stage key: caption}, tests: [[name, target names, other names], ...] in run order,
@@ -53,7 +64,7 @@ EVENTS (SSE; `event: <name>` + `data: <json>`; every payload has "run" = restart
      dog: [x, y, heading] (m, rad CCW from +x, wrapped to [-pi, pi)),
      ob:  [[name, x, y], ...] objects present,  obx: [[name, x, y, radius, inside-name|null], ...],
      cmd: forward/left/right/stop (null on training photos), su: sugar given this tick (0/1),
-     ate: touched the apple this tick (bool), learned: brain learned this tick (bool),
+     ate: ate a fruit this tick (bool; natural variant: su = 1 then), learned: brain learned this tick (bool),
      di: dopamine from us (innate, summed over this tick's glances), ds: dopamine from itself,
      pe: null (kept for demo_show schema compatibility),
      v:  [value of each object in `names`, seen alone at 0.5 m, in innate-reward units (1.0 = sugar)],
@@ -66,30 +77,45 @@ EVENTS (SSE; `event: <name>` + `data: <json>`; every payload has "run" = restart
      seen: [names inside the camera's field of view (ground truth, for highlighting)],
      img: base64 PNG of the 96x24 camera image (data:image/png;base64,<img>),
      cut: feedback loop cut on the main brain (bool),
-     cmp: null or {label, di, ds, v: [...] like v, cut: true} -- comparison brain (loop cut) fed the
-          same frames in lockstep (it does not steer; the main brain steers),
+     cmp: null or {label, kind: "cut"|"mlp"|"lineartd", v: [...] like v (same units: fly's are innate-
+          reward units; a baseline's are scaled so its post-training apple value = the fly's),
+          cut: kind == "cut", di, ds (kind "cut": its dopamine from us / from itself; baselines: null),
+          pe (baselines: summed TD error of this tick's updates, raw reward units; null for "cut" or
+          when it made no update)} -- the comparison learner, fed the SAME views, glance order and
+          sugar in lockstep (it does not steer during the story; the fly brain steers),
      cnt: {ticks, steps, sugar, touches, arrivals, episodes, dop_innate, dop_self, self_frac},
      result: on the last tick of a test: {first: "target"|"other"|null, target, other}, else absent}
   mark    story markers: {run, tick, kind, ...}
      kind "stage"   {st, cap, room}            a stage begins
      kind "putdown" {st, put: [i, n], dog, ob}  the dog was picked up and put down (episode ended)
      kind "values"  {st, v, cmp_v|null}        values at the end of a stage
-     kind "test_result" {test, first, target, other, side}
+     kind "test_result" {test, first, target, other, side,
+                         cmp?: {first, ticks, path: [[x, y], ...] (every 2nd tick)}  comparison's own walk}
+     kind "calibrate" {learner, fly_apple, raw_apple, scale}   baseline value scale frozen (end of training)
      kind "control" {cmd, ...}                 a control was applied (cut, compare, place, ...)
-     kind "done"    {tests: {name: first}, passed (= tests with first == "target", incl. control
-                    tests such as box_vs_cup where "target" is NOT the expected answer), n_tests, sugar_total, self_frac, check_reached}
+     kind "done"    {tests: {name: first}, passed: # non-control tests with first == "target",
+                    n_tests: # non-control tests, headline: first of the "headline" test (or null),
+                    controls: {control test: first}, sugar_total, self_frac, check_reached,
+                    cmp: null | {kind, label, tests, passed, n_tests, headline, controls, v (final values)}}
+     kind "error"   {error}                    the sim thread crashed; it waits for a restart
   state   whenever pause/speed/cut/compare change: <state>
-    state = {run, seed, paused, tps, cut, compare, stage, tick, done}
+  heartbeat  <state>, sent whenever nothing else was sent for 2 s (paused, done, between stages), so
+          the connection stays alive and the page can tell "done" from "disconnected".
+    state = {run, seed, paused, tps, cut, compare: null|"cut"|"mlp"|"lineartd", stage, tick,
+             done: true once the run's tests are over (stage "done")}
   compact (history entry) = {tick, st, di, ds, su, v, cv (comparison v or null), cut}
 
 CONTROLS (POST /control, JSON body)
-    {"cmd": "restart", "seed"?: int, "compare"?: bool, "route"?: str, "variant"?: "strict"|"natural"}
+    {"cmd": "restart", "seed"?: int, "compare"?: false|true(="cut")|"cut"|"mlp"|"lineartd", "route"?: str,
+     "variant"?: "strict"|"natural"}        compare learners start from scratch with the run
     {"cmd": "pause"} | {"cmd": "resume"} | {"cmd": "toggle"}
     {"cmd": "step", "n"?: 1}                  advance n ticks (pauses first)
     {"cmd": "speed", "tps": float}            0 = as fast as possible
     {"cmd": "cut", "on": bool}                cut / restore MBON->DAN feedback (brain.Fb) on the RUNNING brain
-    {"cmd": "compare", "on": bool}            on: fork a copy of the brain as it is NOW with its loop cut,
-                                              run it in lockstep; off: drop it
+    {"cmd": "compare", "on": bool, "kind"?: "cut"|"mlp"|"lineartd" (default "cut")}
+              on + "cut": fork a copy of the fly brain as it is NOW with its loop cut, run it in lockstep
+              on + "mlp"/"lineartd": RESTART the run with the same seed and that baseline from scratch
+              off: drop the comparison
     {"cmd": "skip"}                           end the current stage now, go to the next
     {"cmd": "place", "name": str, "x": m, "y": m}   rooms.json coords; moves it (with anything inside it)
                                               if present, else adds it. Names: catalogue (+ sim_arena colours)
@@ -228,6 +254,70 @@ class FastBrain(SelfRewardBrain):
         self.usage[idx] += self.usage_rate
 
 
+CMP_KINDS = ("cut", "mlp", "lineartd")
+CMP_LABELS = {"cut": "same fly brain, self-reward loop cut", "mlp": "standard neural network (MLP, online TD)",
+              "lineartd": "linear TD learner"}
+
+
+def cmp_kind(v):
+    """compare value from a control / CLI -> None or one of CMP_KINDS (True means "cut")."""
+    if v in (None, False, "", "none", "off"):
+        return None
+    if v is True:
+        return "cut"
+    if v not in CMP_KINDS:
+        raise ValueError(f"compare kind must be one of {CMP_KINDS}")
+    return v
+
+
+class NetLearner:
+    """A standard baseline from baselines.py in the fly brain's place: MLPTD (hidden size matched to the
+    fly's learnable KC->MBON synapses with baselines.match_hidden(fly_params)) or LinearTD, learning
+    rates baselines.CHOSEN_LR. It gets the SAME glance sequence as the fly (SelfRewardBrain.see is
+    reused, so see() -> step() per glance in the same order) and the same sugar.
+    Value scale (baselines' rule, adapted to this story): at the end of reward training the scale is
+    frozen at fly_apple / max(raw_apple, baselines.MIN_DIV), where both are the apple's value on the
+    same read-out view; before that, raw values are shown. step() returns {"pe": TD error of the update
+    it just made (raw reward units, sugar = 1) or None}."""
+
+    see = SelfRewardBrain.see
+
+    def __init__(self, kind, n_bins, seed, wiring):
+        import baselines as B
+        self.kind, self.min_div, self.scale = kind, B.MIN_DIV, 1.0
+        if kind == "mlp":
+            hidden = B.match_hidden(B.fly_params(wiring), n_bins)
+            self.net = B.MLPTD(n_bins, seed, lr=B.CHOSEN_LR["MLPTD"], hidden=hidden)
+        else:
+            self.net = B.LinearTD(n_bins, seed, lr=B.CHOSEN_LR["LinearTD"])
+        self.n_params = B.n_params(self.net)
+
+    @property
+    def prev(self):
+        return self.net.prev
+
+    def step(self, x, sugar=0.0, pain=0.0, learn=True):
+        x = np.asarray(x, float)
+        err = None
+        if self.net.prev is not None:
+            px, pr = self.net.prev
+            err = pr + self.net.gamma * self.net._pred(x) - self.net._pred(px)
+        if learn:
+            self.net.step(x, sugar=sugar)
+        return {"pe": err}
+
+    def end_episode(self):
+        self.net.end_episode()
+
+    def value(self, x):
+        return self.scale * self.net.value(x)
+
+    def calibrate(self, fly_apple, x_apple):
+        raw = float(self.net.value(x_apple))
+        self.scale = float(fly_apple) / max(raw, self.min_div)
+        return raw
+
+
 class RealBody(R.Body):
     """Hook for the real robot dog (not implemented here; see the end of roam_sim.py)."""
 
@@ -237,7 +327,7 @@ class RealBody(R.Body):
 
 # =============================================================================== the engine
 class Engine:
-    def __init__(self, wiring, tps=8.0, seed=None, compare=False, route="journey", variant="strict",
+    def __init__(self, wiring, tps=8.0, seed=None, compare=None, route="journey", variant="natural",
                  body="sim", n_train=20, n_check=2, loop=False, paused=False):
         self.wiring, self.wiring_cut = wiring, control(wiring, "no_feedback")
         self.tps, self.route_key, self.variant, self.body_kind = float(tps), route, variant, body
@@ -290,8 +380,9 @@ class Engine:
 
     def state(self):
         return {"run": self.run_id, "seed": getattr(self, "seed", None), "paused": self.paused, "tps": self.tps,
-                "cut": getattr(self, "cut", False), "compare": getattr(self, "twin", None) is not None
-                and self.twin.b is not None, "stage": getattr(self, "stage", None),
+                "cut": getattr(self, "cut", False),
+                "compare": getattr(self, "cmp_kind", None) if getattr(self, "twin", None) is not None
+                and self.twin.b is not None else None, "stage": getattr(self, "stage", None),
                 "tick": getattr(self, "tick", 0), "done": self.done}
 
     def mark(self, kind, **kw):
@@ -305,7 +396,7 @@ class Engine:
         cmd = c.get("cmd")
         if cmd == "restart":
             with self.lock:
-                self.want_restart = {"seed": c.get("seed"), "compare": c.get("compare"),
+                self.want_restart = {"seed": c.get("seed"), "compare": cmp_kind(c.get("compare")),
                                      "route": c.get("route"), "variant": c.get("variant")}
                 self.paused = False
         elif cmd == "pause":
@@ -319,6 +410,10 @@ class Engine:
             self.steps_left += int(c.get("n", 1))
         elif cmd == "speed":
             self.tps = max(0.0, float(c["tps"]))
+        elif cmd == "compare" and c.get("on", True) and cmp_kind(c.get("kind", "cut")) != "cut":
+            with self.lock:                   # a baseline starts from scratch: same seed, new run
+                self.want_restart = {"seed": self.seed, "compare": cmp_kind(c.get("kind"))}
+                self.paused = False
         elif cmd in ("cut", "compare", "skip", "place", "remove"):
             if cmd in ("place", "remove") and c.get("name") not in self.cat:
                 raise ValueError(f"unknown object {c.get('name')!r}; known: {sorted(self.cat)}")
@@ -339,10 +434,12 @@ class Engine:
             if c.get("on", True):
                 b = copy.deepcopy(self.brain)
                 b.Fb = np.zeros_like(b.Fb)
-                self.twin.b, self.cmp_label = b, f"loop cut from tick {self.tick}"
+                self.twin.b, self.cmp_kind = b, "cut"
+                self.cmp_label = f"same fly brain, self-reward loop cut from tick {self.tick}"
             else:
                 self.twin.b = None
-            self.mark("control", cmd="compare", on=self.twin.b is not None, label=self.cmp_label)
+            self.mark("control", cmd="compare", on=self.twin.b is not None, learner=self.cmp_kind,
+                      label=self.cmp_label)
         elif cmd == "skip":
             self.mark("control", cmd="skip", st=self.stage)
             raise Skip()
@@ -424,10 +521,15 @@ class Engine:
         cv = None
         if self.twin.b is not None:
             outs = self.twin.out_b
-            cdi = sum(max(o["dopamine_innate"], 0.0) for o in outs)
-            cds = sum(max(o["dopamine_self"], 0.0) for o in outs)
             cv = self._values(self.twin.b)
-            cmp = {"label": self.cmp_label, "di": r4(cdi), "ds": r4(cds), "v": cv, "cut": True}
+            cmp = {"label": self.cmp_label, "kind": self.cmp_kind, "v": cv, "cut": self.cmp_kind == "cut",
+                   "di": None, "ds": None, "pe": None}
+            if self.cmp_kind == "cut":
+                cmp["di"] = r4(sum(max(o["dopamine_innate"], 0.0) for o in outs))
+                cmp["ds"] = r4(sum(max(o["dopamine_self"], 0.0) for o in outs))
+            else:
+                pes = [o["pe"] for o in outs if o.get("pe") is not None]
+                cmp["pe"] = r4(sum(pes)) if pes else None
         self.twin.out_b = []
         v = self._values(self.brain)
         seen = []
@@ -527,7 +629,7 @@ class Engine:
             self.want_restart = None
         seed = cfg.get("seed")
         self.seed = int(seed) if seed is not None else int(time.time() * 1000) % 1_000_000
-        self.next_cfg = {"seed": None, "compare": cfg.get("compare", False)}
+        self.next_cfg = {"seed": None, "compare": cfg.get("compare")}
         self.route_key = cfg.get("route") or self.route_key
         self.variant = cfg.get("variant") or self.variant
         while not self.cmds.empty():
@@ -538,22 +640,26 @@ class Engine:
         self.rng = np.random.default_rng(s + 31)          # the loop's own randomness
         rz = R.Realism(cam_noise=float(self.g.uniform(0.02, 0.05)), jitter=float(self.g.uniform(0.03, 0.10)))
         self.realism = rz
-        kw = dict(R.BRAIN_KW)
+        kw = dict(getattr(R, "WALK_BRAIN_KW", R.BRAIN_KW))
         ur = kw.pop("usage_rate", None)
         self.brain = FastBrain(self.wiring, N_BINS, seed=s, **kw)
         if ur is not None:
             self.brain.usage_rate = ur
         self.Fb0 = self.brain.Fb.copy()
         cmpb = None
+        self.cmp_kind = cmp_kind(cfg.get("compare"))
         self.cmp_label = None
-        if cfg.get("compare"):
+        if self.cmp_kind == "cut":
             cmpb = FastBrain(self.wiring_cut, N_BINS, seed=s, **kw)
             if ur is not None:
                 cmpb.usage_rate = ur
-            self.cmp_label = "same brain, loop cut from the start"
+            self.cmp_label = CMP_LABELS["cut"] + " (from the start)"
+        elif self.cmp_kind is not None:
+            cmpb = NetLearner(self.cmp_kind, N_BINS, s, self.wiring)
+            self.cmp_label = f"{CMP_LABELS[self.cmp_kind]}, {cmpb.n_params} parameters"
         self.twin = Twin(self.brain, cmpb)
         if self.body_kind == "sim":
-            self.body = R.SimBody(seed=s, realism=rz, half=R.WALK_HALF)
+            self.body = self._make_body(s)
         else:
             self.body = RealBody()
         self.ro = Arena(seed=10_000 + s, noise=0.0, jitter=0.0)   # readout camera (clean)
@@ -566,6 +672,7 @@ class Engine:
         tests = list(R.WALK_TESTS)
         self.g.shuffle(tests)
         self.tests = tests
+        self.control_tests = tuple(getattr(R, "CONTROL_TESTS", ("box_vs_cup",)))
         self.titles = dict(getattr(R, "WALK_TITLES", {}))
         self.titles.setdefault("train", "Reward training")
         self.tick, self.stage, self.room, self.put, self.test = 0, None, None, None, None
@@ -580,7 +687,8 @@ class Engine:
                 "wiring": {"source": w.source, "P": P, "K": K, "M": w.mbon_kc.shape[0], "D": w.dan_mbon.shape[0],
                            "beta": w.beta, "syn": {k: int((getattr(w, k) > 0).sum())
                                                    for k in ("kc_pn", "mbon_kc", "dan_mbon", "mbon_dan")}},
-                "variant": self.variant, "route": self.route, "names": self.names, "catalogue": self.cat,
+                "variant": self.variant, "compare": self.cmp_kind, "compare_label": self.cmp_label,
+                "control_tests": list(self.control_tests), "route": self.route, "names": self.names, "catalogue": self.cat,
                 "rooms": self.rooms, "offset": [self.ox, self.oy], "titles": self.titles,
                 "tests": [[t, list(a), list(b)] for t, a, b in tests],
                 "realism": {"cam_noise": round(rz.cam_noise, 4), "jitter": round(rz.jitter, 4),
@@ -592,7 +700,14 @@ class Engine:
                 except queue.Full:
                     pass
         print(f"[run {self.run_id}] seed {s}  route {self.route}  tests {[t[0] for t in tests]}  "
-              f"compare {cmpb is not None}", flush=True)
+              f"variant {self.variant}  compare {self.cmp_kind}", flush=True)
+
+    def _make_body(self, s):
+        try:   # the walk story's body: eating fruit (apple, orange) gives sugar and the fruit is eaten
+            return R.SimBody(seed=s, realism=self.realism, half=R.WALK_HALF,
+                             foods=getattr(R, "WALK_FOODS", ("apple",)), consume=True)
+        except TypeError:
+            return R.SimBody(seed=s, realism=self.realism, half=R.WALK_HALF)
 
     def _begin(self, stage, room):
         self.stage, self.room, self.put = stage, room, None
@@ -607,6 +722,7 @@ class Engine:
         objs = [R.wobj(nm, x - self.ox, y - self.oy) for names, x, y in groups_room for nm in names]
         self.twin.end_episode()               # lifted: nothing follows
         self.body.setup(objs, pose, pose_noise=(0.0, 0.0))
+        self.last_setup = (objs, pose)
         self.put = [i, n]
         dog, ob = self._world()
         self.mark("putdown", st=self.stage, put=self.put, dog=[r4(dog[0]), r4(dog[1]), r4((dog[2] + np.pi) % (2 * np.pi) - np.pi)],
@@ -653,6 +769,12 @@ class Engine:
             R.train_reward(self.twin, self.n_train, self.seed, emit=self.on_train, ro=self.ro)
         except Skip:
             self.twin.end_episode()
+        if isinstance(self.twin.b, NetLearner):
+            self._values(self.brain)          # makes sure the read-out views exist
+            fly_apple = self.brain.value(self._ro_x["apple"])
+            raw = self.twin.b.calibrate(fly_apple, self._ro_x["apple"])
+            self.mark("calibrate", learner=self.cmp_kind, fly_apple=r4(fly_apple), raw_apple=r4(raw),
+                      scale=r4(self.twin.b.scale))
         self._end_values("train")
         # ---- an apple on the kitchen floor, roughly ahead
         self._begin("check", "kitchen")
@@ -681,43 +803,84 @@ class Engine:
                 pass
             self._end_values(key)
         # ---- tests, learning OFF
-        results = {}
-        for tname, tgt, oth in self.tests:
+        results, cmp_results = {}, {}
+        for ti, (tname, tgt, oth) in enumerate(self.tests):
             self._begin(tname, getattr(R, "TEST_ROOM", "patio"))
             self.test = tname
             side = int(g.choice([-1, 1]))
             pt = (side * g.uniform(0.35, 0.5), g.uniform(1.0, 1.4))      # rooms.json coords
             po = (-side * g.uniform(0.35, 0.5), g.uniform(1.0, 1.4))
             self._put_down([(tgt, *pt), (oth, *po)], (0.0, -oy, np.pi / 2 + g.normal(0, 0.1)), 1, 1)
-            first = {"hit": None}
+            objs0, pose0 = copy.deepcopy(self.last_setup[0]), self.last_setup[1]
+            if hasattr(self.body, "foods"):
+                self.body.foods = ()          # tests: learning off, nothing is eaten (an eaten fruit would vanish
+                                              # before the dog reaches the scoring radius)
             r_t = self.cat[tgt[0]]["r"] + R.SimBody.DOG_R + 0.08
             r_o = self.cat[oth[0]]["r"] + R.SimBody.DOG_R + 0.08
 
-            def check():
-                x, y, _ = self.body.truth()[0]
-                x, y = x + self.ox, y + self.oy
-                if np.hypot(x - pt[0], y - pt[1]) < r_t:
-                    first["hit"] = "target"
-                elif np.hypot(x - po[0], y - po[1]) < r_o:
-                    first["hit"] = "other"
-                if first["hit"] is not None:
-                    self.pending_result = {"first": first["hit"], "target": "+".join(tgt), "other": "+".join(oth)}
-                return first["hit"] is not None
+            def hit_test(body, first, live):
+                def check():
+                    x, y, _ = body.truth()[0]
+                    x, y = x + self.ox, y + self.oy
+                    if np.hypot(x - pt[0], y - pt[1]) < r_t:
+                        first["hit"] = "target"
+                    elif np.hypot(x - po[0], y - po[1]) < r_o:
+                        first["hit"] = "other"
+                    if first["hit"] is not None and live:
+                        self.pending_result = {"first": first["hit"], "target": "+".join(tgt),
+                                               "other": "+".join(oth)}
+                    return first["hit"] is not None
+                return check
 
+            first = {"hit": None}
             try:
-                self._loop(150, learn=False, stop_when=check)
+                self._loop(150, learn=False, stop_when=hit_test(self.body, first, True))
             except Skip:
                 pass
             results[tname] = first["hit"]
-            self.mark("test_result", test=tname, first=first["hit"], target="+".join(tgt), other="+".join(oth),
-                      side=side)
+            res = {"test": tname, "first": first["hit"], "target": "+".join(tgt), "other": "+".join(oth), "side": side}
+            if self.twin.b is not None:       # the comparison learner on its own twin body, same layout and pose
+                cres = self._cmp_test(objs0, pose0, hit_test, ti)
+                cmp_results[tname] = cres["first"]
+                res["cmp"] = cres
+            self.mark("test_result", **res)
             self.test = None
         st = self.stats
         tot = st.dop_innate + st.dop_self
         self.stage = "done"
-        self.mark("done", tests=results, passed=sum(v == "target" for v in results.values()), n_tests=len(results),
-                  sugar_total=st.sugar, self_frac=r4(st.dop_self / tot) if tot > 0 else 0.0, check_reached=reached)
-        print(f"[run {self.run_id}] done: {results}", flush=True)
+
+        def score(rs):
+            main = {k: v for k, v in rs.items() if k not in self.control_tests}
+            return {"passed": sum(v == "target" for v in main.values()), "n_tests": len(main),
+                    "headline": rs.get("headline"), "controls": {k: v for k, v in rs.items() if k in self.control_tests}}
+
+        done = {"tests": results, **score(results), "sugar_total": st.sugar,
+                "self_frac": r4(st.dop_self / tot) if tot > 0 else 0.0, "check_reached": reached, "cmp": None}
+        if self.twin.b is not None:
+            done["cmp"] = {"kind": self.cmp_kind, "label": self.cmp_label, "tests": cmp_results, **score(cmp_results),
+                           "v": self._values(self.twin.b)}
+        self.mark("done", **done)
+        print(f"[run {self.run_id}] done: {results}" + (f"  cmp {self.cmp_kind}: {cmp_results}" if cmp_results else ""),
+              flush=True)
+
+    def _cmp_test(self, objs, pose, hit_test, ti):
+        """Comparison learner walks the same test on its own twin body (learning off, unpaced, not streamed
+        per tick). Returns {first, ticks, path: [[x, y], ...] every 2nd tick in rooms.json coords}."""
+        body = self._make_body(self.seed + 50_000 + ti)
+        body.setup(copy.deepcopy(objs), pose, pose_noise=(0.0, 0.0))
+        if hasattr(body, "foods"):
+            body.foods = ()
+        path, first = [], {"hit": None}
+
+        def on(e):
+            if e.get("kind") == "tick" and len(path) < 400:
+                (x, y, _), _ = body.truth()
+                path.append([r4(x + self.ox), r4(y + self.oy)])
+
+        stats = R.LoopStats()
+        R.brain_loop(body, self.twin.b, R.walk_parts, 150, on_event=on, learn=False, sugar=0.0, params=self.params,
+                     rng=np.random.default_rng(self.seed + 77 + ti), stats=stats, stop_when=hit_test(body, first, False))
+        return {"first": first["hit"], "ticks": stats.ticks, "path": path[::2]}
 
 
 # =============================================================================== HTTP
@@ -734,7 +897,10 @@ button{margin:2px}td{padding:1px 8px}.bar{display:inline-block;height:10px;backg
 <button onclick="ctl({cmd:'speed',tps:4})">4 tps</button><button onclick="ctl({cmd:'speed',tps:8})">8</button>
 <button onclick="ctl({cmd:'speed',tps:30})">30</button><button onclick="ctl({cmd:'speed',tps:0})">max</button><br>
 <button onclick="ctl({cmd:'cut',on:!S.cut})">cut loop on/off</button>
-<button onclick="ctl({cmd:'compare',on:!S.compare})">compare on/off</button>
+compare: <button onclick="ctl({cmd:'compare',on:true,kind:'cut'})">cut (fork now)</button>
+<button onclick="ctl({cmd:'compare',on:true,kind:'mlp'})">mlp</button>
+<button onclick="ctl({cmd:'compare',on:true,kind:'lineartd'})">lineartd</button>
+<button onclick="ctl({cmd:'compare',on:false})">off</button>
 <button onclick="ctl({cmd:'skip'})">skip stage</button>
 <button onclick="ctl({cmd:'restart'})">restart</button>
 <button onclick="ctl({cmd:'restart',compare:true})">restart + compare</button></div>
@@ -747,7 +913,7 @@ const es=new EventSource('/events');
 es.addEventListener('hello',e=>{H=JSON.parse(e.data);S=H.state;$('marks').textContent='';
  $('obj').innerHTML=Object.keys(H.catalogue).map(n=>`<option>${n}</option>`).join('');
  H.marks.forEach(addMark);if(H.last)draw(H.last)});
-es.addEventListener('state',e=>{S=JSON.parse(e.data)});
+es.addEventListener('state',e=>{S=JSON.parse(e.data)});es.addEventListener('heartbeat',e=>{S=JSON.parse(e.data)});
 es.addEventListener('mark',e=>addMark(JSON.parse(e.data)));
 es.addEventListener('frame',e=>draw(JSON.parse(e.data)));
 function addMark(m){const p=$('marks');const c=Object.assign({},m);delete c.run;p.textContent+=JSON.stringify(c)+'\n';p.scrollTop=1e9}
@@ -771,9 +937,9 @@ function draw(f){F=f;if(!H)return;const c=$('map'),g=c.getContext('2d');g.clearR
  $('cap').textContent=f.cap+(f.put?` (put-down ${f.put[0]}/${f.put[1]})`:'')+' — '+f.room;
  $('info').textContent=` run ${f.run} seed ${f.seed} ${f.wiring} tick ${f.tick} cmd ${f.cmd} ${S.paused?'PAUSED':''} tps ${S.tps}${f.cut?' LOOP CUT':''}`;
  $('look').textContent='sees: '+f.look.map(p=>`${p.n}@${'LCR'[p.t]} v=${p.v}`).join('  ')+(f.su?'  SUGAR':'');
- $('vals').innerHTML='<tr><td></td><td>value (main)</td><td>'+(f.cmp?'cut':'')+'</td></tr>'+H.names.map((n,i)=>
+ $('vals').innerHTML='<tr><td></td><td>value (main)</td><td>'+(f.cmp?f.cmp.kind:'')+'</td></tr>'+H.names.map((n,i)=>
   `<tr><td>${n}</td><td><span class=bar style="width:${Math.max(0,f.v[i])*200}px"></span> ${f.v[i]}</td><td>${f.cmp?f.cmp.v[i]:''}</td></tr>`).join('');
- const k=f.cnt;$('cnt').textContent=`dopamine from us ${f.di}  from itself ${f.ds} | totals: us ${k.dop_innate} itself ${k.dop_self} (${Math.round(100*k.self_frac)}% self) sugar ${k.sugar} steps ${k.steps} arrivals ${k.arrivals}`+(f.cmp?` | cmp ds ${f.cmp.ds}`:'')+(f.result?' | RESULT '+JSON.stringify(f.result):'')}
+ const k=f.cnt;$('cnt').textContent=`dopamine from us ${f.di}  from itself ${f.ds} | totals: us ${k.dop_innate} itself ${k.dop_self} (${Math.round(100*k.self_frac)}% self) sugar ${k.sugar} steps ${k.steps} arrivals ${k.arrivals}`+(f.cmp?` | cmp ${f.cmp.kind} ds ${f.cmp.ds} pe ${f.cmp.pe}`:'')+(f.result?' | RESULT '+JSON.stringify(f.result):'')}
 </script></body></html>"""
 
 STATIC_EXT = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".json": "application/json",
@@ -859,10 +1025,10 @@ def make_handler(engine: Engine, page: str):
                 self.wfile.flush()
                 while True:
                     try:
-                        kind, msg = q.get(timeout=10)
-                        self.wfile.write(f"event: {kind}\ndata: {msg}\n\n".encode())
-                    except queue.Empty:
-                        self.wfile.write(b": keepalive\n\n")
+                        kind, msg = q.get(timeout=2)
+                    except queue.Empty:       # quiet (paused / done): heartbeat with the state
+                        kind, msg = "heartbeat", json.dumps(engine.state())
+                    self.wfile.write(f"event: {kind}\ndata: {msg}\n\n".encode())
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
@@ -894,7 +1060,7 @@ def bench(wiring, n, compare):
     tt = np.array(eng.tick_time[-n:]) * 1000
     print(f"{wiring.source}: {eng.tick - k0} ticks in {dt:.1f} s = {(eng.tick - k0) / dt:.1f} ticks/s "
           f"(stage now {eng.stage}; frame build incl. value readout median {np.median(tt):.1f} ms)"
-          f"{' with comparison brain' if compare else ''}")
+          f"{' with comparison ' + compare if compare else ''}")
 
 
 def main():
@@ -904,9 +1070,11 @@ def main():
     ap.add_argument("--seed", type=int, default=None, help="first run's seed (default: from the clock)")
     ap.add_argument("--tps", type=float, default=8.0, help="ticks per second (0 = as fast as possible)")
     ap.add_argument("--page", default="demo_show_live.html", help="file served at /")
-    ap.add_argument("--compare", action="store_true", help="run a loop-cut comparison brain in lockstep")
+    ap.add_argument("--compare", nargs="?", const="cut", default=None, choices=CMP_KINDS,
+                    help="comparison learner run in lockstep: cut (default if no value), mlp, lineartd")
     ap.add_argument("--route", default="journey", help=f"roam_sim.ROUTES key: {list(R.ROUTES)}")
-    ap.add_argument("--variant", default="strict", choices=("strict", "natural"))
+    ap.add_argument("--variant", default="natural", choices=("strict", "natural"),
+                    help="natural: eating fruit (apple, orange) gives sugar; strict: no sugar after training")
     ap.add_argument("--body", default="sim", choices=("sim", "real"))
     ap.add_argument("--paused", action="store_true", help="start paused")
     ap.add_argument("--loop", action="store_true", help="restart with a new seed 20 s after each run ends")
