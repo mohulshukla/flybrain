@@ -11,6 +11,18 @@ differ. Failures are not hidden: if a test is failed the stream shows it.
     python3 demo_live.py --real --seed 42 --tps 12 --compare          # loop-cut twin (= --compare cut)
     python3 demo_live.py --real --compare mlp                         # standard network baseline in lockstep
     python3 demo_live.py --real --bench 300    # measure achievable ticks/sec (no server), then exit
+    python3 demo_live.py --real --eyes photo [--eyes-desc hybrid|color|cnn] [--compare cut|mlp|lineartd]
+                                               # photo_sim's 320x240 photo camera + pretrained eyes
+
+EYES. --eyes color (default): roam_sim's 96x24 colour-disc camera, hue-histogram parts (12 inputs).
+--eyes photo (needs --real): photo_sim.PhotoBody renders a 320x240 first-person photo-sprite image per
+room; photo_sim.PhotoEyes (background subtraction against the empty-room render -> masks -> colour+CNN
+descriptor -> fixed projection onto the 685 PNs) gives the parts; brains are photo_sim.make_brain
+(685 inputs, identity retina, sparse kc_pn); training = photo_sim.train_reward_photo (contrast 1.5);
+loop params + group_gap=20, ior_thr=1.0; value read-outs = mean of brain.value over photo_sim.readout_x
+(each object alone at 0.5 and 0.9 m). Baselines in photo mode get the same 685-d PN vector (MLP hidden
+size re-matched to the fly's learnable synapses; learning rates are baselines.CHOSEN_LR, tuned on the
+colour features, NOT re-tuned for photo inputs). Photo mode is weaker than colour mode (see report).
 
     stdlib only (http.server, threading, json, zlib); numpy + scipy as the rest of the repo.
 
@@ -63,7 +75,8 @@ EVENTS (SSE; `event: <name>` + `data: <json>`; every payload has "run" = restart
      catalogue: {name: {rgb: [r,g,b] 0..1, r: radius m}}, rooms: <rooms.json as loaded>,
      offset: [ox, oy] (sim = rooms.json - offset; ALL positions in the stream are rooms.json coords),
      titles: {stage key: caption}, tests: [[name, target names, other names], ...] in run order,
-     realism: {cam_noise, jitter, motion_noise}, cam: {w: 96, h: 24, fov_deg: 70},
+     realism: {cam_noise, jitter, motion_noise}, eyes: "color"|"photo", eyes_desc: str|null,
+     cam: {w, h, fov_deg: 70, img_fmt: "png"|"jpeg"}  (colour 96x24 png, photo 320x240 jpeg),
      state: <state>, history: [compact, ...] (every tick so far), marks: [mark, ...] so far,
      last: <last frame or null>}
   frame   one per tick:
@@ -79,7 +92,8 @@ EVENTS (SSE; `event: <name>` + `data: <json>`; every payload has "run" = restart
      eaten: fruit name eaten this tick or null, from: container being climbed or null,
      src: why cmd was chosen -- "steer" (valued thing in view: L/C/R values), "explore" (nothing valued:
           brain-weighted random walk, see probs), "search" (nothing valued: search turn), "bout" (a queued
-          arrive / turn-away / walk-off sequence), "bump" (explore walked into something) or null (photo),
+          arrive / turn-away / walk-off sequence), "bump" (explore walked into something), or any newer
+          roam_sim.brain_loop source passed through as-is (seen: "scan", "avoid"); null on training photos,
      probs: [p(left), p(forward), p(right)] of an explore choice, else null, learned: brain learned this tick (bool),
      di: dopamine from us (innate, summed over this tick's glances), ds: dopamine from itself,
      pe: null (kept for demo_show schema compatibility),
@@ -89,9 +103,14 @@ EVENTS (SSE; `event: <name>` + `data: <json>`; every payload has "run" = restart
            ~best, search turn when nothing is valued; -1 = nothing there / inhibition of return).
            All walking comes from these values; the story only picks put-down poses and room contents.
            On training photos (k "look") cmd is null and vals are the photo's part values per third,
-     look: [{n: object name or "?", t: third 0..2, s: size (pixel fraction), v: value}, ...] parts it sees,
+     look: [{n: object name or "?", t: third 0..2, s: size (pixel fraction), v: value,
+             x0?, x1?: image columns the part spans (photo mode; and colour mode if walk_parts gives them),
+             box?: [x0, y0, x1, y1] and poly?: [[x, y], ...] (<= 48 points) outline of the part's mask in
+             camera-image pixels (photo mode)}, ...] parts the eyes segmented (photo: n is display only,
+             from the renderer's label image; the loop never uses it),
      seen: [names inside the camera's field of view (ground truth, for highlighting)],
-     img: base64 PNG of the 96x24 camera image (data:image/png;base64,<img>),
+     img: base64 camera image; format and size in hello.cam: colour mode PNG 96x24
+          (data:image/png;base64,<img>), photo mode JPEG 320x240 quality 70 (data:image/jpeg;base64,<img>),
      cut: feedback loop cut on the main brain (bool),
      cmp: null or {label, kind: "cut"|"mlp"|"lineartd", v: [...] like v (same units: fly's are innate-
           reward units; a baseline's are scaled so its post-training apple value = the fly's),
@@ -159,6 +178,7 @@ import sys
 import threading
 import time
 import zlib
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
@@ -346,8 +366,8 @@ class NetLearner:
     def value(self, x):
         return self.scale * self.net.value(x)
 
-    def calibrate(self, fly_apple, x_apple):
-        raw = float(self.net.value(x_apple))
+    def calibrate(self, fly_apple, raw_apple):
+        raw = float(raw_apple)
         self.scale = float(fly_apple) / max(raw, self.min_div)
         self.v_peak *= self.scale            # values are linear in the scale: keep the peak in the new units
         return raw
@@ -363,10 +383,18 @@ class RealBody(R.Body):
 # =============================================================================== the engine
 class Engine:
     def __init__(self, wiring, tps=8.0, seed=None, compare=None, route="journey", variant="natural",
-                 body="sim", n_train=20, n_check=2, loop=False, paused=False, search=None):
+                 body="sim", n_train=20, n_check=2, loop=False, paused=False, search=None, eyes="color",
+                 eyes_desc="hybrid"):
         self.wiring, self.wiring_cut = wiring, control(wiring, "no_feedback")
         self.tps, self.route_key, self.variant, self.body_kind = float(tps), route, variant, body
         self.n_train, self.n_check, self.loop, self.search = n_train, n_check, loop, search
+        self.eyes_mode, self.eyes_desc, self.eyes, self.PS = eyes, eyes_desc, None, None
+        if eyes == "photo":
+            import photo_sim
+            if wiring.kc_pn.shape[1] != 685:
+                raise SystemExit("--eyes photo needs the real FlyWire wiring (685 PNs): add --real")
+            self.PS = photo_sim
+            self.eyes = photo_sim.PhotoEyes(desc=eyes_desc)
         self.names = list(R.WALK_NAMES)
         self.cat = catalogue()
         self.bins = {n: int(R._hue_bins(np.array([self.cat[n]["rgb"]]))[0]) for n in self.cat}
@@ -532,13 +560,23 @@ class Engine:
         """roam_sim.walk_value for every object. The readout camera is noise-free, so each object's
         view (largest part's histogram) is the same every time: computed once, then only brain.value()."""
         if not hasattr(self, "_ro_x"):
-            self._ro_x = {}
+            self._ro_x = {}                   # name -> [input vector or None, ...] (one per read-out distance)
             for n in self.names:
-                tap = type("Tap", (), {"value": lambda _s, x, n=n: self._ro_x.__setitem__(n, np.array(x)) or 0.0})()
-                R.walk_value(tap, self.ro, n)
-        return [r4(brain.value(self._ro_x[n])) if n in self._ro_x else 0.0 for n in self.names]
+                if self.eyes_mode == "photo":    # photo_sim.readout_x: alone, straight ahead, 0.5 and 0.9 m
+                    self._ro_x[n] = self.PS.readout_x(self.eyes, n)
+                else:
+                    tap = type("Tap", (), {"value": lambda _s, x, n=n: self._ro_x.__setitem__(n, [np.array(x)]) or 0.0})()
+                    R.walk_value(tap, self.ro, n)
+        return [r4(self._val(brain, n)) for n in self.names]
+
+    def _val(self, brain, n, raw=False):
+        f = (lambda x: brain.net.value(x)) if raw else brain.value
+        xs = self._ro_x.get(n) or [None]
+        return float(np.mean([float(f(x)) if x is not None else 0.0 for x in xs]))
 
     def _name_of(self, part):
+        if self.eyes_mode == "photo":
+            return part.get("name") or "?"
         b = part.get("bin")
         here = [o.name for o in self.body.arena.objects] if self.body_kind == "sim" else []
         for n in here + list(self.cat):
@@ -585,9 +623,8 @@ class Engine:
              "cmd": cmd, "su": int(su > 0), "ate": bool(ate), "learned": bool(learned),
              "di": r4(dop[0]), "ds": r4(dop[1]), "pe": None, "v": v,
              "vals": [r4(x) for x in vals],
-             "look": [{"n": self._name_of(p), "t": int(p.get("third", 1)), "s": r4(p.get("size", 0)),
-                       "v": r4(p.get("value", -1))} for p in (parts or [])],
-             "seen": seen, "img": png_b64(img), "cut": self.cut, "cmp": cmp,
+             "look": [self._look(p) for p in (parts or [])],
+             "seen": seen, "img": self._img(img), "cut": self.cut, "cmp": cmp,
              **(self.tick_extra or {"act": None, "eaten": None, "from": None, "src": None, "probs": None}),
              "cnt": {"ticks": self.tick, "steps": st.steps, "sugar": st.sugar, "touches": st.touches,
                      "arrivals": st.arrivals, "episodes": st.episodes, "dop_innate": r4(st.dop_innate),
@@ -602,6 +639,31 @@ class Engine:
         self.tick_extra = None
         self.tick_time.append(time.time() - t0)
         self._gate()
+
+    def _img(self, img):
+        if self.eyes_mode != "photo":
+            return png_b64(img)
+        import cv2
+        a = np.clip(np.round(np.asarray(img) * 255), 0, 255).astype(np.uint8)
+        ok, buf = cv2.imencode(".jpg", a[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 70])
+        return base64.b64encode(buf.tobytes()).decode("ascii")
+
+    def _look(self, p):
+        d = {"n": self._name_of(p), "t": int(p.get("third", 1)), "s": r4(p.get("size", 0)),
+             "v": r4(p.get("value", -1))}
+        if "x0" in p:
+            d["x0"], d["x1"] = int(p["x0"]), int(p["x1"])
+        cs = p.get("contour")
+        if cs is not None and len(cs):
+            import cv2
+            c = max(cs, key=cv2.contourArea)
+            poly = cv2.approxPolyDP(c, 1.5, True).reshape(-1, 2)
+            if len(poly) > 48:
+                poly = poly[np.linspace(0, len(poly) - 1, 48).astype(int)]
+            pts = np.vstack([q.reshape(-1, 2) for q in cs])
+            d["box"] = [int(pts[:, 0].min()), int(pts[:, 1].min()), int(pts[:, 0].max()), int(pts[:, 1].max())]
+            d["poly"] = poly.astype(int).tolist()
+        return d
 
     def _world(self):
         """(dog pose, objects) in rooms.json coordinates."""
@@ -693,20 +755,29 @@ class Engine:
         self.realism = rz
         kw = dict(getattr(R, "WALK_BRAIN_KW", R.BRAIN_KW))
         ur = kw.pop("usage_rate", None)
-        self.brain = Brain(self.wiring, N_BINS, seed=s, **kw)
-        if ur is not None:
-            self.brain.usage_rate = ur
+        photo = self.eyes_mode == "photo"
+        nf = 685 if photo else N_BINS                     # photo eyes: the PN vector is the brain input
+        if photo:                                         # exactly photo_sim.make_brain (sparse kc_pn, identity retina)
+            self.brain = self.PS.make_brain(self.wiring, s)
+            self.eyes.ms, self.eyes.n, self.eyes.protos = 0.0, 0, []
+        else:
+            self.brain = Brain(self.wiring, N_BINS, seed=s, **kw)
+            if ur is not None:
+                self.brain.usage_rate = ur
         self.Fb0 = self.brain.Fb.copy()
         cmpb = None
         self.cmp_kind = cmp_kind(cfg.get("compare"))
         self.cmp_label = None
         if self.cmp_kind == "cut":
-            cmpb = Brain(self.wiring_cut, N_BINS, seed=s, **kw)
-            if ur is not None:
-                cmpb.usage_rate = ur
+            if photo:
+                cmpb = self.PS.make_brain(self.wiring, s, feedback_cut=True)
+            else:
+                cmpb = Brain(self.wiring_cut, N_BINS, seed=s, **kw)
+                if ur is not None:
+                    cmpb.usage_rate = ur
             self.cmp_label = CMP_LABELS["cut"] + " (from the start)"
         elif self.cmp_kind is not None:
-            cmpb = NetLearner(self.cmp_kind, N_BINS, s, self.wiring)
+            cmpb = NetLearner(self.cmp_kind, nf, s, self.wiring)
             self.cmp_label = f"{CMP_LABELS[self.cmp_kind]}, {cmpb.n_params} parameters"
         self.twin = Twin(self.brain, cmpb)
         if self.body_kind == "sim":
@@ -717,6 +788,11 @@ class Engine:
         self.ro = Arena(seed=10_000 + s, noise=0.0, jitter=0.0)   # readout camera (clean)
         self.stats = R.LoopStats()
         self.params = R.walk_loop_params(**({"search": self.search} if self.search else {}))
+        if self.eyes_mode == "photo":   # as photo_sim.run_photo_walk: pixel gap 96 -> 320 px, ior on sum-1 PN vectors
+            self.params = replace(self.params, group_gap=20, ior_thr=1.0)
+            self.features = lambda img: self.eyes(img, self.body)
+        else:
+            self.features = R.walk_parts
         route = list(R.ROUTES[self.route_key])
         rest = route[1:]
         self.g.shuffle(rest)
@@ -749,7 +825,9 @@ class Engine:
                 "tests": [[t, list(a), list(b)] for t, a, b in tests],
                 "realism": {"cam_noise": round(rz.cam_noise, 4), "jitter": round(rz.jitter, 4),
                             "motion_noise": rz.motion_noise},
-                "cam": {"w": 96, "h": 24, "fov_deg": 70}}
+                "eyes": self.eyes_mode, "eyes_desc": self.eyes_desc if self.eyes_mode == "photo" else None,
+                "cam": ({"w": 320, "h": 240, "fov_deg": 70, "img_fmt": "jpeg"} if self.eyes_mode == "photo"
+                        else {"w": 96, "h": 24, "fov_deg": 70, "img_fmt": "png"})}
             for q in self.clients:
                 try:
                     q.put_nowait(("hello", self._hello_payload()))
@@ -759,6 +837,9 @@ class Engine:
               f"variant {self.variant}  compare {self.cmp_kind}", flush=True)
 
     def _make_body(self, s):
+        if self.eyes_mode == "photo":
+            return self.PS.PhotoBody(seed=s, realism=self.realism, half=R.WALK_HALF, foods=R.WALK_FOODS,
+                                     consume=True, climb=True)
         try:   # the walk story's body: eating fruit (apple, orange) gives sugar and the fruit is eaten
             b = R.SimBody(seed=s, realism=self.realism, half=R.WALK_HALF,
                           foods=getattr(R, "WALK_FOODS", ("apple",)), consume=True, climb=True)
@@ -803,6 +884,8 @@ class Engine:
         """groups in rooms.json coords: [(names, x, y)]; pose in sim coords."""
         objs = [R.wobj(nm, x - self.ox, y - self.oy) for names, x, y in groups_room for nm in names]
         self.twin.end_episode()               # lifted: nothing follows
+        if self.eyes_mode == "photo":         # photo camera: floor / wall textures of this room
+            self.body.room = self.room if self.room in self.PS.ROOMS else "patio"
         self.body.setup(objs, pose, pose_noise=(0.0, 0.0))
         self.last_setup = (objs, pose)
         self.put = [i, n]
@@ -812,7 +895,7 @@ class Engine:
 
     def _loop(self, ticks, learn=True, stop_when=None):
         give = 1.0 if self.variant == "natural" else 0.0
-        R.brain_loop(self.body, self.twin, R.walk_parts, ticks, on_event=self.on_tick, learn=learn,
+        R.brain_loop(self.body, self.twin, self.features, ticks, on_event=self.on_tick, learn=learn,
                      sugar=give if learn else 0.0, params=self.params, rng=self.rng, stats=self.stats,
                      stop_when=stop_when)
 
@@ -850,13 +933,17 @@ class Engine:
         # ---- reward training
         self._begin("train", self.route[0] if self.route else "kitchen")
         try:
-            R.train_reward(self.twin, self.n_train, self.seed, emit=self.on_train, ro=self.ro)
+            if self.eyes_mode == "photo":
+                self.PS.train_reward_photo(self.twin, self.eyes, self.n_train, self.seed, contrast=1.5,
+                                           emit=self.on_train)
+            else:
+                R.train_reward(self.twin, self.n_train, self.seed, emit=self.on_train, ro=self.ro)
         except Skip:
             self.twin.end_episode()
         if isinstance(self.twin.b, NetLearner):
             self._values(self.brain)          # makes sure the read-out views exist
-            fly_apple = self.brain.value(self._ro_x["apple"])
-            raw = self.twin.b.calibrate(fly_apple, self._ro_x["apple"])
+            fly_apple = self._val(self.brain, "apple")
+            raw = self.twin.b.calibrate(fly_apple, self._val(self.twin.b, "apple", raw=True))
             self.cmp_stats.vmax *= self.twin.b.scale
             self.mark("calibrate", learner=self.cmp_kind, fly_apple=r4(fly_apple), raw_apple=r4(raw),
                       scale=r4(self.twin.b.scale))
@@ -978,8 +1065,12 @@ class Engine:
 
         cs = self.cmp_stats
         t0 = cs.ticks
-        R.brain_loop(body, self.twin.b, R.walk_parts, 150, on_event=on, learn=False, sugar=0.0, params=self.params,
+        feats = R.walk_parts if self.eyes_mode != "photo" else (lambda img: self.eyes(img, body))
+        protos = list(self.eyes.protos) if self.eyes_mode == "photo" else None
+        R.brain_loop(body, self.twin.b, feats, 150, on_event=on, learn=False, sugar=0.0, params=self.params,
                      rng=rng, stats=cs, stop_when=hit_test(body, first, False))
+        if protos is not None:                # the eyes' online appearance ids: as if the twin never looked
+            self.eyes.protos = protos
         return {"first": first["hit"], "ticks": cs.ticks - t0, "path": path[::2]}
 
 
@@ -1033,7 +1124,8 @@ function draw(f){F=f;if(!H)return;const c=$('map'),g=c.getContext('2d');g.clearR
  if(f.dog){const[a,b,s]=tx(f.dog[0],f.dog[1]),h=f.dog[2];g.save();g.translate(a,b);g.rotate(-h);
   g.fillStyle='rgba(255,200,0,.18)';g.beginPath();g.moveTo(0,0);g.arc(0,0,2.5*s,-0.61,0.61);g.fill();
   g.fillStyle='#333';g.beginPath();g.moveTo(0.12*s,0);g.lineTo(-0.08*s,0.06*s);g.lineTo(-0.08*s,-0.06*s);g.fill();g.restore()}
- $('cam').src='data:image/png;base64,'+f.img;
+ const fmt=(H.cam&&H.cam.img_fmt)||'png';$('cam').src='data:image/'+fmt+';base64,'+f.img;
+ $('cam').style.height=fmt=='jpeg'?'360px':'120px';
  $('cap').textContent=f.cap+(f.put?` (put-down ${f.put[0]}/${f.put[1]})`:'')+' — '+f.room;
  $('info').textContent=` run ${f.run} seed ${f.seed} ${f.wiring} tick ${f.tick} cmd ${f.cmd} ${S.paused?'PAUSED':''} tps ${S.tps}${f.cut?' LOOP CUT':''}`;
  $('look').textContent='sees: '+f.look.map(p=>`${p.n}@${'LCR'[p.t]} v=${p.v}`).join('  ')+(f.su?'  SUGAR':'');
@@ -1146,9 +1238,9 @@ def load_wiring(real):
     return synthetic_wiring()
 
 
-def bench(wiring, n, compare):
+def bench(wiring, n, compare, eyes="color", eyes_desc="hybrid"):
     """Run the story with no pacing and no clients; report ticks/sec over n ticks (after training)."""
-    eng = Engine(wiring, tps=0, compare=compare, paused=True)
+    eng = Engine(wiring, tps=0, compare=compare, paused=True, eyes=eyes, eyes_desc=eyes_desc)
     time.sleep(0.5)
     eng.control({"cmd": "speed", "tps": 0})
     t0, k0 = time.time(), eng.tick
@@ -1180,14 +1272,19 @@ def main():
                     help="what the loop does when nothing is valued (default: roam_sim's walk setting)")
     ap.add_argument("--paused", action="store_true", help="start paused")
     ap.add_argument("--loop", action="store_true", help="restart with a new seed 20 s after each run ends")
+    ap.add_argument("--eyes", default="color", choices=("color", "photo"),
+                    help="color: 96x24 colour-disc camera + hue parts; photo: photo_sim's 320x240 photo camera "
+                         "+ pretrained eyes (needs --real)")
+    ap.add_argument("--eyes-desc", default="hybrid", choices=("hybrid", "color", "cnn"),
+                    help="photo eyes' object descriptor (photo_sim.PhotoEyes desc)")
     ap.add_argument("--bench", type=int, default=0, help="measure ticks/sec over N ticks and exit")
     a = ap.parse_args()
     wiring = load_wiring(a.real)
     if a.bench:
-        bench(wiring, a.bench, a.compare)
+        bench(wiring, a.bench, a.compare, eyes=a.eyes, eyes_desc=a.eyes_desc)
         return
     eng = Engine(wiring, tps=a.tps, seed=a.seed, compare=a.compare, route=a.route, variant=a.variant,
-                 body=a.body, loop=a.loop, paused=a.paused, search=a.search)
+                 body=a.body, loop=a.loop, paused=a.paused, search=a.search, eyes=a.eyes, eyes_desc=a.eyes_desc)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(eng, a.page))
     srv.daemon_threads = True
     print(f"demo_live: {wiring.source} wiring, http://localhost:{a.port}/  (debug: /debug, stream: /events)",
