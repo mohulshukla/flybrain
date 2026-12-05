@@ -2,21 +2,26 @@
 
 DEFAULT STORY (--story walk, run_walk):
   1. reward training: ~20 varied photos of an apple, each with sugar (+ unrewarded photos of a cyan block /
-     violet plum). In the strict variant this is the ONLY reward ever given.
+     violet plum).
+  FOOD (natural variant, the default): afterwards sugar comes only from EATING fruit (apple or orange) that
+     the dog walked up to by itself; an eaten fruit disappears (it is back at the next put-down). Bowl, mat,
+     cup and box never give sugar: their value can only come from the brain's own dopamine.
+     strict variant (--variants strict): no sugar at all after reward training (fruit is still eaten).
   2. kitchen check: an apple on the floor; the dog walks to it on its own.
   3. rooms (ROUTES["journey"]): kitchen (apple in a red bowl), living room (apple next to an orange),
-     workshop (orange in the bowl, no apple). Each room also has a never-paired distractor (box / cup).
+     workshop (orange in the bowl, no apple), patio (empty bowl on a blue mat, no fruit). Each room also has a never-paired distractor (box / cup).
      The dog is put down 3 times per room at a random spot and heading (sometimes facing away) and walks.
   4. the test, new room (patio), learning OFF: bowl with an orange in it vs a cup ("headline"); also
-     reported, not shown: orange vs cup, orange-in-bowl vs orange-in-cup, bowl vs cup, box vs cup, mat vs cup.
-  Every run is repeated with control(w, "no_feedback"). natural variant: touching the apple also gives sugar.
+     reported, not shown: orange vs cup, orange-in-bowl vs orange-in-cup, (empty) bowl vs cup, box vs cup,
+     mat vs cup, apple vs cup.
+  Every run is repeated with control(w, "no_feedback") (self-reward loop cut, same seed).
 
 WHO MOVES THE DOG: every motor command (forward / left / right / stop) in every room and test comes from
 brain_loop, i.e. from the brain's values of the parts the camera sees in the left / centre / right thirds
 (turn to the best third, forward when the centre is best, search-turn in place when nothing is valued,
 nose-forward/stand/turn-away after arriving). No waypoints, no scripted approach, no use of object
 positions in the loop. Scripted: only where the dog is put down and which objects are in the room.
-Ground truth is used only inside SimBody (walls, collisions, touching the apple) and for scoring/replay.
+Ground truth is used only inside SimBody (walls, collisions, eating fruit) and for scoring/replay.
 Runs where the dog never finds the target are counted as failures ("neither").
 
 WALK EVENTS (on_event(dict) of run_walk; for the 3D page). Coordinates: metres, sim frame (room centred
@@ -32,6 +37,7 @@ on (0, 0), dog heading in radians CCW from +x); rooms.json frame = sim + ROOM_OF
    produced cmd (-1 = nothing / inhibited), "parts": [{"bin", "third", "thirds", "size", "cx", "value", "x"}],
    "dop": [from us, from itself] this tick, "ate", "sugar", "sugar_total", "learned",
    "objects": [(name, x, y, radius, inside)], "img"}         one control tick (brain_loop)
+  {"kind": "eat", "stage", "food", "sugar" (0 in strict), "pose"}   the dog ate a fruit (it disappears)
   {"kind": "test_result", "test", "first": "target"|"other"|None, "target", "other", "side"}
 
 OLDER STORY (--story roam, run_roam): one control loop (`brain_loop`) in a bare arena. The loop only talks to an abstract `Body` (frame / send / ate) and takes the feature extractor as a
@@ -59,8 +65,8 @@ Design choices (numbers in the sweep notes of the hand-off report):
                   arrival = best third filled OR the view stops growing while walking (vision-only bump),
                   then inhibition of return on that view (40 ticks) and a turn away; after eating also walk off.
 
-    python3 roam_sim.py                      # walk story: strict + natural, normal + no_feedback, 10 seeds,
-                                             # writes roam_replay.html (strict, seed 0)
+    python3 roam_sim.py                      # walk story: natural + strict, normal + no_feedback, 10 seeds,
+                                             # writes roam_replay.html (natural, seed 0)
     python3 roam_sim.py --route inbowl       # walk story through other rooms (see ROUTES)
     python3 roam_sim.py --story roam         # the older arena story (options below apply to it)
     python3 roam_sim.py --seeds 3 --no-replay
@@ -370,13 +376,15 @@ class SimBody(Body):
     EAT_DIST = 0.24    # touching the apple (centre distance)
     REARM_DIST = 0.30  # a new bite needs the dog to have backed off this far
 
-    def __init__(self, seed=0, realism: Realism = DEFAULT, half=1.25):
+    def __init__(self, seed=0, realism: Realism = DEFAULT, half=1.25, foods=("apple",), consume=False):
         self.arena = Arena(seed=seed, noise=realism.cam_noise, jitter=realism.jitter,
                            motion_noise=realism.motion_noise)
         self.rz = realism
         self.rng = np.random.default_rng(seed + 7919)
         self.half = half
         self.buf, self.armed = [], True
+        self.foods, self.consume = tuple(foods), consume  # consume: an eaten fruit disappears
+        self.last_eaten, self.on_eat = None, None         # on_eat(name) is called just before ate() -> True
 
     # ---- the experimenter (not the loop): rearrange the arena and put the dog down
     def setup(self, objects, pose, pose_noise=(0.05, 0.15)):
@@ -407,18 +415,29 @@ class SimBody(Body):
             self._move(cmd)
 
     def ate(self):
+        """Touching a fruit = at the rim of whatever it sits in (bowl) or of the fruit itself."""
         a = self.arena
-        food = next((o for o in a.objects if o.name == "apple"), None)
-        if food is None:
-            return False
-        d = float(np.hypot(food.x - a.x, food.y - a.y))
-        # touching = at the rim of whatever the apple sits in (bowl) or of the apple itself
-        outer = max(o.r for o in a.objects if np.hypot(o.x - food.x, o.y - food.y) < 0.01)
-        eat = max(self.EAT_DIST, outer + self.DOG_R + 0.05)
-        if self.armed and d < eat:
-            self.armed = False
+        best = None
+        for food in (o for o in a.objects if o.name in self.foods):
+            d = float(np.hypot(food.x - a.x, food.y - a.y))
+            outer = max(o.r for o in a.objects if np.hypot(o.x - food.x, o.y - food.y) < 0.01)
+            eat = max(self.EAT_DIST, outer + self.DOG_R + 0.05)
+            if d < eat and (best is None or d < best[1]):
+                best = (food, d, eat)
+        if self.consume:  # the fruit is eaten and disappears (it is back at the next put-down)
+            if best is None:
+                return False
+            self.last_eaten = best[0].name
+            if self.on_eat:
+                self.on_eat(best[0].name)
+            a.objects.remove(best[0])
             return True
-        if d > eat + (self.REARM_DIST - self.EAT_DIST):
+        if best is not None and self.armed:  # roam story: the apple stays; a new bite needs backing off
+            self.armed = False
+            self.last_eaten = best[0].name
+            return True
+        if best is None and all(np.hypot(o.x - a.x, o.y - a.y) > self.REARM_DIST
+                                for o in a.objects if o.name in self.foods):
             self.armed = True
         return False
 
@@ -1012,6 +1031,7 @@ WALK = {  # name: (rgb, radius m)
 NEUTRAL = {"block": ((0.1, 0.9, 0.9), 0.10), "plum": ((0.5, 0.1, 0.9), 0.08)}  # reward-training contrast only
 WALK_NAMES = list(WALK)
 WALK_HALF = 1.6   # room half-size (3.2 m square)
+WALK_FOODS = ("apple", "orange")  # fruit: eating gives sugar (natural variant). Everything else never does.
 
 
 def wobj(name, x, y):
@@ -1152,7 +1172,8 @@ JOURNEY = {
                         groups=[(("mat", "bowl"), -0.4, 1.15), (("cup",), 0.6, 0.5)]),
 }
 ROUTES = {  # which rooms, in order
-    "journey": ["kitchen", "living_room", "workshop"],     # default
+    "journey": ["kitchen", "living_room", "workshop", "mat_room"],  # default (+ an empty bowl on a mat)
+    "journey3": ["kitchen", "living_room", "workshop"],    # the same without the mat room
     "beside": ["kitchen", "living_room"],                  # orange only ever seen beside the apple
     "inbowl": ["kitchen", "workshop"],                     # orange only ever seen in the (valued) bowl
     "kitchen": ["kitchen"],                                # orange never seen before the test
@@ -1165,6 +1186,7 @@ WALK_TESTS = (  # name, target group, other group (each group = nested names, co
     ("bowl_vs_cup", ("bowl",), ("cup",)),
     ("box_vs_cup", ("box",), ("cup",)),
     ("mat_vs_cup", ("mat",), ("cup",)),
+    ("apple_vs_cup", ("apple",), ("cup",)),               # food it has eaten: the feedback-cut twin should pass too
 )
 TEST_ROOM = "patio"
 WALK_TITLES = {"train": "Reward training: apple photos + sugar", "check": "Kitchen: does it walk to an apple?",
@@ -1173,9 +1195,9 @@ WALK_TITLES = {"train": "Reward training: apple photos + sugar", "check": "Kitch
                "headline": "The test (new room, learning off): bowl with an orange vs a cup"}
 
 
-def run_walk(wiring: MBWiring, seed=0, variant="strict", on_event=None, realism: Realism = DEFAULT,
+def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism: Realism = DEFAULT,
              params: LoopParams = None, brain_kw=None, n_train=20, n_check=2, check_ticks=120,
-             route="journey", test_ticks=150, tests=WALK_TESTS, ticks_scale=1.0):
+             route="journey", test_ticks=150, tests=WALK_TESTS, ticks_scale=1.0, puts=None):
     """Walk story: reward training, an apple check, the rooms of ROUTES[route] (the dog is put down and
     walks), then tests with learning off. Returns {"values": {stage: {object: value}}, "tests": {name:
     {"first": "target"|"other"|None, ...}}, "sugar": per room, "check_reached", "apple_views", "ticks",
@@ -1187,15 +1209,29 @@ def run_walk(wiring: MBWiring, seed=0, variant="strict", on_event=None, realism:
     brain = SelfRewardBrain(wiring, N_BINS, seed=seed, **kw)
     if usage_rate is not None:
         brain.usage_rate = usage_rate
-    body = SimBody(seed=seed, realism=realism, half=WALK_HALF)
+    body = SimBody(seed=seed, realism=realism, half=WALK_HALF, foods=WALK_FOODS, consume=True)
     ro = Arena(seed=10_000 + seed)
     g = np.random.default_rng(3000 + seed)       # start poses, test sides (the experimenter)
+    eaten = {}                                    # {stage: {fruit: count}}
+
+    def on_eat(name):  # SimBody calls this just before ate() returns True (before any learning)
+        st_ = cur["stage"]
+        eaten.setdefault(st_, {}).setdefault(name, 0)
+        eaten[st_][name] += 1
+        if name == "orange" and "orange_value_before_first_bite" not in out:
+            out["orange_value_before_first_bite"] = walk_value(brain, ro, "orange")
+            out["orange_first_bite_stage"] = st_
+        if cur["test"]:  # eating a fruit in a test counts as reaching it (it can happen before the scoring radius)
+            cur["eat_pose"] = body.truth()[0]
+        emit({"kind": "eat", "stage": st_, "food": name, "sugar": give, "pose": body.truth()[0]})
+    body.on_eat = on_eat
     rng = np.random.default_rng(seed + 31)        # the loop's own randomness
     stats = LoopStats()
     emit = on_event or (lambda e: None)
-    cur = {"stage": None, "test": None, "room": None}
+    cur = {"stage": None, "test": None, "room": None, "eat_pose": None}
     out = {"variant": variant, "seed": seed, "route": route, "values": {"start": walk_readout(brain, ro)},
            "sugar": {}, "tests": {}, "n_check": n_check}
+    give = 1.0 if variant == "natural" else 0.0   # natural: eating any fruit gives sugar; strict: never
     ox, oy = ROOM_OFFSET
 
     def ev(e):
@@ -1235,7 +1271,6 @@ def run_walk(wiring: MBWiring, seed=0, variant="strict", on_event=None, realism:
         h = np.arctan2(ty - y, tx - x) + g.choice([-1, 1]) * g.uniform(0.3, np.pi)  # sometimes facing away
         return (x, y, h)
 
-    give = 1.0 if variant == "natural" else 0.0
     # ---- an apple on the kitchen floor, roughly ahead: does it walk to it?
     reached = 0
     for _ in range(n_check):
@@ -1253,7 +1288,7 @@ def run_walk(wiring: MBWiring, seed=0, variant="strict", on_event=None, realism:
         rm = JOURNEY[key]
         s0 = stats.sugar
         main = rm["groups"][0]
-        for _ in range(rm["puts"]):
+        for _ in range(puts or rm["puts"]):
             put_down(key, rm.get("room", key), rm["groups"], start_near(main[1:]))
             brain_loop(body, brain, walk_parts, int(rm["ticks"] * ticks_scale), on_event=ev, sugar=give, params=p,
                        rng=rng, stats=stats)
@@ -1267,7 +1302,7 @@ def run_walk(wiring: MBWiring, seed=0, variant="strict", on_event=None, realism:
         side = g.choice([-1, 1])
         pos_t = (side * g.uniform(0.35, 0.5), -oy + g.uniform(1.0, 1.4))
         pos_o = (-side * g.uniform(0.35, 0.5), -oy + g.uniform(1.0, 1.4))
-        cur["test"] = tname
+        cur["test"], cur["eat_pose"] = tname, None
         put_down(tname, TEST_ROOM, [(tgt, pos_t[0] + ox, pos_t[1] + oy), (oth, pos_o[0] + ox, pos_o[1] + oy)],
                  (0.0, -oy, np.pi / 2 + g.normal(0, 0.1)))
         first = {"hit": None}
@@ -1275,6 +1310,11 @@ def run_walk(wiring: MBWiring, seed=0, variant="strict", on_event=None, realism:
         r_o = WALK[oth[0]][1] + SimBody.DOG_R + 0.08
 
         def check():
+            if cur["eat_pose"] is not None:  # ate a fruit: whichever group it was closer to
+                x, y, _ = cur["eat_pose"]
+                near_t = np.hypot(x - pos_t[0], y - pos_t[1]) <= np.hypot(x - pos_o[0], y - pos_o[1])
+                first["hit"] = "target" if near_t else "other"
+                return True
             x, y, _ = body.truth()[0]
             if np.hypot(x - pos_t[0], y - pos_t[1]) < r_t:
                 first["hit"] = "target"
@@ -1290,6 +1330,7 @@ def run_walk(wiring: MBWiring, seed=0, variant="strict", on_event=None, realism:
         cur["test"] = None
     out["ticks"] = stats.ticks
     out["sugar_total"] = stats.sugar
+    out["eaten"] = eaten
     return out
 
 
@@ -1319,19 +1360,26 @@ REPLAY_TESTS = ("headline",)  # the other tests are reported as numbers, not sho
 
 def walk_captions(variant, route):
     rooms = ROUTES[route] if isinstance(route, str) else route
+    nat = variant == "natural"
     c = {"train": "Reward training. Photos of an apple (near, far, left, right, different light), each one paired "
-                  "with sugar, plus a few photos of other things without sugar. This is the only time we ever give "
-                  "it a reward" + (" in this version." if variant == "strict" else "; in this version eating an "
-                                   "apple later also gives sugar."),
+                  "with sugar, plus a few photos of other things without sugar." +
+                  (" From now on, sugar comes only from actually eating fruit (apple or orange) the dog walked to "
+                   "itself. Bowls, mats, cups and boxes never give sugar: any value they get, the brain gives them."
+                   if nat else " This is the only time we ever give it a reward in this version."),
          "check": "Kitchen. An apple on the floor. Nobody steers the dog: it walks to the apple because the brain "
-                  "now predicts reward when it sees one." + (" No sugar this time." if variant == "strict" else "")}
+                  "now predicts reward when it sees one." + (" It eats it: sugar." if nat else " No sugar this time.")}
     say = {"kitchen": "The apple sits in a red bowl. Walking up to it, the dog sees apple and bowl together; the apple "
-                      "makes the brain fire its own dopamine, and that teaches it the bowl is good too.",
+                      "makes the brain fire its own dopamine, and that teaches it the bowl is good too." +
+                      (" Eating the apple gives sugar; the bowl never does." if nat else ""),
            "living_room": "An orange sits right next to an apple. The orange was never rewarded, but it keeps being "
-                          "seen together with something the brain already values.",
+                          "seen together with something the brain already values" +
+                          (", so it is already worth something before the first bite (then eating it gives sugar)."
+                           if nat else "."),
            "workshop": "No apple at all: an orange in the red bowl. The bowl's learned value (from the kitchen) can "
-                       "now teach the orange.",
-           "mat_room": "The empty bowl stands on a blue mat. No apple. The mat can only gain value from the bowl."}
+                       "now teach the orange." + (" Eating the orange gives sugar; the bowl stays behind, empty."
+                                                   if nat else ""),
+           "mat_room": "The empty bowl stands on a blue mat. No fruit, no sugar. The mat can only gain value from "
+                       "the bowl."}
     for k in rooms:
         c[k] = say.get(k, JOURNEY[k]["say"]) + (" A cup or box stands elsewhere in the room as a distractor; "
                                                 "it is never seen together with the valued things.")
@@ -1345,7 +1393,8 @@ def walk_captions(variant, route):
              "bowl_vs_cup": "Test: an empty bowl vs a cup.",
              "box_vs_cup": "Control test: the box and the cup were both in the rooms but never next to anything it "
                            "liked. It should approach neither.",
-             "mat_vs_cup": "Control test: a mat (never seen on this route, or seen under the bowl) vs a cup."}
+             "mat_vs_cup": "Test: a mat (never seen on this route, or seen under the bowl) vs a cup.",
+             "apple_vs_cup": "Test: an apple vs a cup."}
     c.update(tests)
     return c
 
@@ -1461,7 +1510,7 @@ def main_walk(a, wiring, realism):
             first = False
     print(f"({time.time() - t0:.0f} s)")
     if a.replay:
-        v = a.replay_variant or ("strict" if "strict" in a.variants.split(",") else a.variants.split(",")[0])
+        v = a.replay_variant or a.variants.split(",")[0]
         size, nf = write_walk_replay(a.out, wiring, 0, v, realism, params, None, a.route, a.n_train)
         print(f"wrote {a.out} ({size / 1e6:.2f} MB, {nf} frames per panel, variant {v}, seed 0)")
 
@@ -1485,10 +1534,12 @@ def main():
     ap.add_argument("--search", choices=("left", "right", "random"), default=None,
                     help="search-turn direction (default: left for tuned, random per put-down for loose)")
     ap.add_argument("--wander", action="store_true", help="random short walks while searching")
-    ap.add_argument("--variants", default="strict,natural")
+    ap.add_argument("--variants", default="natural,strict",
+                    help="walk story: natural (default; eating fruit gives sugar) and/or strict (sugar only in "
+                         "reward training)")
     ap.add_argument("--replay", dest="replay", action="store_true", default=True)
     ap.add_argument("--no-replay", dest="replay", action="store_false")
-    ap.add_argument("--replay-variant", default=None, help="default: the better-working variant")
+    ap.add_argument("--replay-variant", default=None, help="default: the first of --variants")
     ap.add_argument("--out", default="roam_replay.html")
     a = ap.parse_args()
 
