@@ -1,7 +1,40 @@
-"""Free-roaming, continuously-learning robot dog driven by the self-rewarding fly brain.
+"""Robot dog driven by the self-rewarding fly brain: it walks, sees and learns continuously.
 
-ONE control loop (`brain_loop`) drives the dog the whole time and learns from what it sees as it moves.
-The loop only talks to an abstract `Body` (frame / send / ate) and takes the feature extractor as a
+DEFAULT STORY (--story walk, run_walk):
+  1. reward training: ~20 varied photos of an apple, each with sugar (+ unrewarded photos of a cyan block /
+     violet plum). In the strict variant this is the ONLY reward ever given.
+  2. kitchen check: an apple on the floor; the dog walks to it on its own.
+  3. rooms (ROUTES["journey"]): kitchen (apple in a red bowl), living room (apple next to an orange),
+     workshop (orange in the bowl, no apple). Each room also has a never-paired distractor (box / cup).
+     The dog is put down 3 times per room at a random spot and heading (sometimes facing away) and walks.
+  4. the test, new room (patio), learning OFF: bowl with an orange in it vs a cup ("headline"); also
+     reported, not shown: orange vs cup, orange-in-bowl vs orange-in-cup, bowl vs cup, box vs cup, mat vs cup.
+  Every run is repeated with control(w, "no_feedback"). natural variant: touching the apple also gives sugar.
+
+WHO MOVES THE DOG: every motor command (forward / left / right / stop) in every room and test comes from
+brain_loop, i.e. from the brain's values of the parts the camera sees in the left / centre / right thirds
+(turn to the best third, forward when the centre is best, search-turn in place when nothing is valued,
+nose-forward/stand/turn-away after arriving). No waypoints, no scripted approach, no use of object
+positions in the loop. Scripted: only where the dog is put down and which objects are in the room.
+Ground truth is used only inside SimBody (walls, collisions, touching the apple) and for scoring/replay.
+Runs where the dog never finds the target are counted as failures ("neither").
+
+WALK EVENTS (on_event(dict) of run_walk; for the 3D page). Coordinates: metres, sim frame (room centred
+on (0, 0), dog heading in radians CCW from +x); rooms.json frame = sim + ROOM_OFFSET (0, 0.8).
+  {"kind": "stage", "stage", "brain"}                       stage starts (brain object: for value readouts)
+  {"kind": "train", "stage": "train", "i", "name", "sugar", "img" (H,W,3 float), "parts", "dist", "bearing",
+   "apple_value", "dop": [from us, from itself]}             one reward-training photo
+  {"kind": "values", "stage", "values": {object: value}}     readout (each object alone at 0.5 m) after a stage
+  {"kind": "room", "room", "stage", "offset", "layout": [{"names" (nested, container first), "x", "y"}]}
+                                                             room change; layout in rooms.json coordinates
+  {"kind": "putdown", "stage", "room", "pose": (x, y, heading), "objects"}   dog placed (scripted)
+  {"kind": "tick", "stage", "room", "test" (None or test name), "pose", "cmd", "vals": [L, C, R] values that
+   produced cmd (-1 = nothing / inhibited), "parts": [{"bin", "third", "thirds", "size", "cx", "value", "x"}],
+   "dop": [from us, from itself] this tick, "ate", "sugar", "sugar_total", "learned",
+   "objects": [(name, x, y, radius, inside)], "img"}         one control tick (brain_loop)
+  {"kind": "test_result", "test", "first": "target"|"other"|None, "target", "other", "side"}
+
+OLDER STORY (--story roam, run_roam): one control loop (`brain_loop`) in a bare arena. The loop only talks to an abstract `Body` (frame / send / ate) and takes the feature extractor as a
 parameter, so the same loop can run on the real Bittle (see "Running on the real dog" at the end).
 
 Stages. The "rooms" are one 2.5 m arena that people rearrange; the dog is picked up and put back down
@@ -26,7 +59,10 @@ Design choices (numbers in the sweep notes of the hand-off report):
                   arrival = best third filled OR the view stops growing while walking (vision-only bump),
                   then inhibition of return on that view (40 ticks) and a turn away; after eating also walk off.
 
-    python3 roam_sim.py                      # strict + natural, normal + no_feedback, 10 seeds, replay
+    python3 roam_sim.py                      # walk story: strict + natural, normal + no_feedback, 10 seeds,
+                                             # writes roam_replay.html (strict, seed 0)
+    python3 roam_sim.py --route inbowl       # walk story through other rooms (see ROUTES)
+    python3 roam_sim.py --story roam         # the older arena story (options below apply to it)
     python3 roam_sim.py --seeds 3 --no-replay
     python3 roam_sim.py --noisy              # pessimistic realism knobs (see NOISY)
     python3 roam_sim.py --learn-every 3      # learn on every 3rd non-empty frame instead of on change

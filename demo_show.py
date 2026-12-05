@@ -381,7 +381,12 @@ def main():
     ap.add_argument("--no-net", action="store_true", help="do not record the standard neural network baseline")
     ap.add_argument("--source", choices=["together", "flashcards"], default="together",
                     help="together.run_together (objects side by side; default) or sim_arena.run_protocol")
+    ap.add_argument("--live", action="store_true",
+                    help="write demo_show_live.html: the page driven live by demo_live.py's event stream (no runs recorded)")
+    ap.add_argument("--server", default="", help="with --live: stream base URL baked into the page (default: same origin, then http://localhost:8792)")
     a = ap.parse_args()
+    if a.live:
+        return write_live(a.out or "demo_show_live.html", a.server)
     out_path = a.out or ("demo_show_real.html" if a.real else "demo_show.html")
 
     if a.real:
@@ -401,8 +406,8 @@ def main():
 
     net_info = net_rate = lin_rate = None
     if a.source == "flashcards":
-        for rid, label, w in (("fly", "Fly brain — self-reward ON", wiring),
-                              ("cut", "Same brain — self-reward loop cut", control(wiring, "no_feedback"))):
+        for rid, label, w in (("fly", "Fly brain, self-reward on", wiring),
+                              ("cut", "Same brain, self-reward loop cut", control(wiring, "no_feedback"))):
             ev = []
             out = run_protocol(w, seed=a.seed, on_event=ev.append)
             r = adapt(ev, out, a.seed, names, pool, a.full)
@@ -418,7 +423,7 @@ def main():
             scale = rec["probe"].scale
             r = adapt(ev, out, a.seed, names, pool, a.full, pe=rec["pe"], pe_end=rec["pe_end"], scale=scale)
             nparams = B.n_params(rec["probe"].b)
-            r.update(id="net", label="Standard neural network — same size", kind="net",
+            r.update(id="net", label="Standard neural network, same size", kind="net",
                      netInfo=f"1-hidden-layer MLP, {hidden} hidden units, {nparams} weights, online TD, "
                              f"lr {B.CHOSEN_LR['MLPTD']}")
             runs.append(r)
@@ -431,8 +436,8 @@ def main():
             net_rate = (5, 20, None, 17)  # measured in baselines.py (20 seeds, synthetic wiring)
     else:
         import together
-        for rid, label, w in (("fly", "Fly brain — self-reward ON", wiring),
-                              ("cut", "Same brain — self-reward loop cut", control(wiring, "no_feedback"))):
+        for rid, label, w in (("fly", "Fly brain, self-reward on", wiring),
+                              ("cut", "Same brain, self-reward loop cut", control(wiring, "no_feedback"))):
             ev, out, rec = record_together("fly", a.seed, wiring=w)
             plain = together.run_together(w, seed=a.seed)
             assert plain["card_test"] == out["card_test"], "recorder changed the run"
@@ -450,7 +455,7 @@ def main():
             ev, out, rec = record_together("net", a.seed, net=spec)
             r = adapt_together(ev, out, rec, names, pool, a.full, scale=rec.probe.scale)
             nparams = B.n_params(rec.probe.b)
-            r.update(id="net", label="Standard neural network — same size", kind="net",
+            r.update(id="net", label="Standard neural network, same size", kind="net",
                      netInfo=f"1-hidden-layer MLP, {hidden} hidden units, {nparams} weights, online TD, "
                              f"lr {B.CHOSEN_LR['MLPTD']}, same glances via its step()")
             runs.append(r)
@@ -490,7 +495,7 @@ def main():
            " and the ".join(taught) if taught else "The fly brain learned nothing beyond the apple") +
           (", and walked to the card." if fly["card"]["reached"] else f", but {verdict(fly)}."))
     s2 = (f"Loop cut: learned {', '.join(n for n in names if n in cut['learned']) or 'nothing'}"
-          f" · {verdict(cut)}.")
+          f", {verdict(cut)}.")
     with open(ROOMS_JSON, encoding="utf-8") as f:
         rooms = json.load(f)
     data = {"names": names, "colours": {n: [int(round(c * 255)) for c in COLOURS[n]] for n in COLOURS},
@@ -541,134 +546,770 @@ def main():
           f"{len(runs[0]['frames'])} frames in the fly run)")
 
 
-TEMPLATE = r"""<!DOCTYPE html>
+def write_live(out_path, server=""):
+    """The live page: same look and 3D code as the replay, fed frame by frame by demo_live.py (SSE /events,
+    POST /control). Nothing is recorded here; the page shows only what the stream sends."""
+    with open(THREE_JS, encoding="utf-8") as f:
+        three = f.read()
+    assert "</script" not in three.lower()
+    css = TEMPLATE[TEMPLATE.index("<style>") + len("<style>"):TEMPLATE.index("</style>")]
+    i, j = TEMPLATE.index("//<<SHARED3D"), TEMPLATE.index("//SHARED3D>>")
+    shared = TEMPLATE[i:j]
+    blob = json.dumps({"server": server}).replace("</", "<\\/")
+    html = (TEMPLATE_LIVE.replace("/*__CSS__*/", css).replace("//__SHARED3D__", shared)
+            .replace("/*__DATA__*/null", blob).replace("/*__THREE__*/", three))
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(html)
+    print(f"wrote {out_path} ({len(html) / 1e6:.2f} MB). Start the stream with: python3 demo_live.py --real  "
+          f"(then open http://localhost:8792/)")
+
+
+TEMPLATE_LIVE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>A robot dog that rewards itself</title>
+<title>Self-rewarding fly brain, live</title>
 <style>
-:root { --bg:#06070a; --ink:#eef1f6; --mute:#8f98a8; --dim:#525b69; --line:#1a2029;
-  --amber:#ffab2e; --cyan:#3fe0ff; --grey:#aab2bf; --ok:#8dffc0; }
-* { box-sizing:border-box; }
-html, body { margin:0; height:100%; background:var(--bg); overflow:hidden; color:var(--ink);
-  font-family:-apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  -webkit-font-smoothing:antialiased; }
-#stage { position:absolute; left:0; top:0; width:1920px; height:1080px; transform-origin:0 0; }
-#top { position:absolute; left:34px; top:22px; right:34px; height:70px; display:flex; justify-content:space-between; align-items:flex-start; }
-.title { font-size:38px; font-weight:700; letter-spacing:-0.6px; line-height:1.05; }
-.sub { font-size:18.5px; color:var(--mute); margin-top:7px; }
-.sub b { color:var(--ink); font-weight:600; }
-.sub .a { color:var(--amber); } .sub .c { color:var(--cyan); }
-#pick { display:flex; gap:18px; align-items:center; font-size:16px; color:var(--mute); padding-top:6px; }
-#pick label { display:flex; gap:8px; align-items:center; }
-select { font:inherit; font-size:16px; color:var(--ink); background:#11151c; border:1px solid #232a35; border-radius:8px; padding:6px 10px; }
-#world { position:absolute; left:34px; top:104px; width:1250px; height:806px; border-radius:16px; overflow:hidden; background:#090b0f; }
-#gl { position:absolute; left:0; top:0; width:1250px; height:806px; display:block; }
-#vign { position:absolute; inset:0; pointer-events:none;
-  background:radial-gradient(ellipse at 50% 45%, rgba(0,0,0,0) 55%, rgba(0,0,0,0.55) 100%); }
-#fade { position:absolute; inset:0; background:#000; opacity:0; pointer-events:none; }
-.view { position:absolute; overflow:hidden; pointer-events:none; }
-.vlab { position:absolute; left:20px; top:16px; font-size:21px; font-weight:650; text-shadow:0 1px 8px #000; }
-.vlab small { display:block; font-size:18px; font-weight:600; color:#c3cad5; margin-top:2px; }
-.vsep { position:absolute; top:0; bottom:0; width:2px; background:#06070a; }
-.cam { position:absolute; right:18px; top:16px; text-align:right; }
-.cam canvas { display:block; image-rendering:pixelated; image-rendering:crisp-edges; border-radius:4px;
-  box-shadow:0 0 0 1px rgba(255,255,255,0.16), 0 6px 24px rgba(0,0,0,0.6); background:#888; }
-.cam span { display:block; font-size:18px; font-weight:600; color:#cfd5de; margin-top:6px; text-shadow:0 1px 6px #000; }
-.ff { position:absolute; left:20px; top:76px; font-size:17px; font-weight:700; color:#0b0d11; background:#e8edf4;
-  border-radius:6px; padding:3px 9px; letter-spacing:0.5px; opacity:0; transition:opacity .25s; }
-.lab { position:absolute; left:0; top:0; white-space:nowrap; transform:translate(-50%,-100%); font-weight:650;
-  text-shadow:0 1px 6px rgba(0,0,0,0.9); will-change:transform,opacity; }
-.lab.obj { font-size:16px; font-weight:600; color:#e6e9ef; }
-.lab.tag { font-size:20px; padding:4px 11px; border-radius:999px; color:#0a0c10; text-shadow:none; }
-.lab.tag.us { background:var(--amber); } .lab.tag.self { background:var(--cyan); }
-.lab.tag.none { background:rgba(20,24,30,0.85); color:#8f98a8; border:1px dashed #4a5260; font-weight:600; }
-.lab.tag.pe { background:#c7cdd6; }
-.lab.tag.learn { background:rgba(8,10,14,0.88); color:var(--cyan); border:1.5px solid var(--cyan); }
-.lab.tag.learn.us { color:var(--amber); border-color:var(--amber); background:rgba(8,10,14,0.88); }
-.lab.tag.learn.neutral { color:#e6e9ef; border-color:#9aa3b0; }
-.lab.tag.miss { background:rgba(8,10,14,0.85); color:#8f98a8; border:1.5px dashed #59616e; }
-.lab.big { font-size:34px; font-weight:800; }
-.lab.q { font-size:44px; font-weight:800; color:#e6e9ef; }
-.lab.note { font-size:17px; color:#c9cfd8; font-weight:550; }
-.verdict { position:absolute; left:50%; bottom:22px; transform:translateX(-50%); padding:12px 22px; border-radius:14px;
-  background:rgba(8,10,14,0.86); font-size:26px; font-weight:700; white-space:nowrap; opacity:0; border:1.5px solid #39414d; }
-.verdict.yes { border-color:var(--cyan); color:var(--cyan); }
-.verdict.no { color:#e6e9ef; }
-#card { position:absolute; left:0; right:0; top:42%; height:120px; transform:translateY(-50%); pointer-events:none;
-  display:flex; align-items:center; justify-content:center; opacity:0; }
-#card .band { position:absolute; inset:0; background:linear-gradient(90deg, rgba(6,7,10,0) 0%, rgba(6,7,10,0.88) 18%, rgba(6,7,10,0.88) 82%, rgba(6,7,10,0) 100%); }
-#card .txt { position:relative; font-size:56px; font-weight:800; letter-spacing:-1px; }
-#card .num { color:var(--mute); font-weight:700; margin-right:18px; }
-#capbox { position:absolute; left:34px; top:922px; width:1250px; height:120px; }
-#segs { display:flex; gap:8px; height:26px; align-items:center; }
-.seg { flex:1; height:26px; position:relative; cursor:pointer; }
-.seg i { position:absolute; left:0; right:0; top:0; height:4px; border-radius:2px; background:#222a35; overflow:hidden; }
-.seg i b { position:absolute; left:0; top:0; bottom:0; width:0; background:#e8edf4; }
-.seg span { position:absolute; left:0; top:8px; font-size:14.5px; color:var(--dim); white-space:nowrap; }
-.seg.on span { color:var(--ink); font-weight:600; }
-#cap { font-size:38px; font-weight:700; letter-spacing:-0.4px; margin-top:8px; line-height:1.15; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-#cap.long { font-size:25px; white-space:normal; line-height:1.18; margin-top:6px; }
-#cap.long + #capsub { margin-top:2px; font-size:18px; }
-#capsub { font-size:21px; color:var(--mute); margin-top:6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-#capsub b { color:var(--ink); font-weight:600; }
-#capsub .ffb { color:#0b0d11; background:#e8edf4; border-radius:5px; padding:1px 7px; font-weight:700; font-size:17px; margin-left:6px; }
-#side { position:absolute; left:1312px; top:104px; width:574px; height:938px; }
-.ctrs { display:flex; gap:14px; }
-.ctr { flex:1; padding:6px 0 0 0; }
-.ctr .n { font-size:54px; font-weight:750; line-height:1; font-variant-numeric:tabular-nums; }
-.ctr .l { font-size:17px; color:var(--mute); margin-top:5px; }
-.ctr .l2 { font-size:14.5px; color:var(--dim); margin-top:3px; min-height:18px; }
-.ctr.us .n { color:var(--amber); } .ctr.self .n { color:var(--cyan); }
-.gh { font-size:19px; font-weight:650; margin:16px 0 4px; display:flex; justify-content:space-between; align-items:baseline; }
-.gh span { font-size:14px; font-weight:500; color:var(--dim); }
-canvas.g { display:block; width:574px; cursor:crosshair; }
-#g1 { height:310px; } #g2 { height:140px; }
-#side.tight #g1 { height:262px; } #side.tight #g2 { height:128px; }
-#learn { margin-top:2px; }
-.lr { display:flex; align-items:center; gap:10px; height:31px; font-size:18px; }
-.lr .dot { width:13px; height:13px; border-radius:50%; flex:none; }
-.lr .nm { width:52px; font-weight:650; }
-.lr .st { color:var(--dim); flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.lr .st.y { color:var(--ink); } .lr .st.y.c { color:var(--cyan); } .lr .st.y.a { color:var(--amber); }
-.lr .bs { font-size:14.5px; color:var(--dim); white-space:nowrap; max-width:190px; overflow:hidden; text-overflow:ellipsis; }
-#fn { position:absolute; left:0; right:0; bottom:0; font-size:15px; line-height:1.35; color:#6f7888; }
-#fn .netnote { margin-top:4px; }
-#fn .netnote { color:#8f98a8; }
-#foot { position:absolute; left:34px; right:34px; top:1048px; height:26px; display:flex; align-items:center; gap:12px;
-  font-size:14px; color:var(--dim); opacity:0.5; transition:opacity .2s; }
-#foot:hover { opacity:1; }
-#foot button { font:inherit; color:var(--ink); background:#11151c; border:1px solid #232a35; border-radius:6px; padding:2px 10px; cursor:pointer; }
-#foot input[type=range] { flex:1; accent-color:#c9d1dc; }
-#foot select { font-size:13px; padding:1px 4px; }
-#tm { font-variant-numeric:tabular-nums; min-width:92px; text-align:right; }
-body.rec #foot, body.rec #pick { display:none; }
-body.rec, body.rec * { cursor:none !important; }
-#dim { position:absolute; inset:0; background:rgba(5,6,9,0.78); opacity:0; pointer-events:none; }
-#montage { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; opacity:0; pointer-events:none; }
-#montage .mh { font-size:30px; font-weight:750; letter-spacing:-0.3px; margin-bottom:4px; }
-#montage .ms { font-size:20px; color:var(--mute); margin-bottom:18px; }
-#montage .ms b { color:var(--amber); font-variant-numeric:tabular-nums; }
-#montage .grid { display:grid; gap:14px 22px; }
-.tile { position:relative; opacity:0; transform:translateY(10px); transition:none; }
-.tile canvas { display:block; image-rendering:pixelated; image-rendering:crisp-edges; border-radius:5px; box-shadow:0 0 0 1px rgba(255,255,255,0.14), 0 8px 26px rgba(0,0,0,0.6); }
-.tile .tk { position:absolute; right:-10px; top:-10px; background:var(--amber); color:#0b0d11; font-size:15px; font-weight:800; border-radius:999px; padding:3px 10px; box-shadow:0 2px 10px rgba(0,0,0,0.5); }
-.tile .tn { position:absolute; left:8px; bottom:6px; font-size:14px; font-weight:700; color:#fff; text-shadow:0 1px 4px #000; }
-.tile.cur canvas { box-shadow:0 0 0 2px var(--amber), 0 0 30px rgba(255,171,46,0.45); }
-#err { position:absolute; left:40px; top:120px; color:#ff8a7d; font-size:18px; white-space:pre-wrap; }
+/*__CSS__*/
+/* live page additions */
+#status { font-size:14px; color:var(--ink2); text-align:right; line-height:1.4; }
+#wait { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:var(--paper); font-size:20px; color:var(--ink2); gap:10px; }
+#wait b { color:var(--ink); font-weight:500; font-size:26px; }
+#wait code { font-family:ui-monospace, Menlo, monospace; font-size:16px; color:var(--ink); }
+#wait a { color:var(--ink); }
+#montage .grid { grid-template-columns:repeat(4, auto); gap:10px 18px; }
+.tile .tn { width:auto; font-size:13px; }
+#tests { border-top:1px solid var(--rule); }
+.tr { display:flex; gap:10px; height:27px; align-items:center; font-size:15px; border-bottom:1px solid var(--paper2); }
+.tr .nm { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.tr .rs { font-size:14px; color:var(--ink2); white-space:nowrap; }
+.tr .rs.on { color:var(--ink); }
+#foot select, #foot button { font-size:13px; }
+#g1 { height:262px; } #g2 { height:96px; } .lr { height:25px; } .gh { margin-top:12px; } #fn { font-size:12px; line-height:1.35; }
+#foot .sp { flex:1; }
+#foot.pin { opacity:1; }
+.view.placing { cursor:crosshair; pointer-events:auto; }
 </style>
 </head>
 <body>
 <div id="stage">
   <div id="top">
     <div>
-      <div class="title">A robot dog that rewards itself</div>
+      <div class="title">Self-rewarding fly brain, live</div>
+      <div class="sub" id="subtitle">Waiting for the simulation</div>
+    </div>
+    <div id="status"></div>
+  </div>
+  <div id="world">
+    <canvas id="gl"></canvas>
+    <div id="views"></div>
+    <div id="dim"></div>
+    <div id="montage"><div class="mh">Reward training</div><div class="ms"></div><div class="grid"></div></div>
+    <div id="card"><div class="txt"><span class="num"></span><span class="t"></span></div></div>
+    <div id="fade"></div>
+    <div id="wait"><b>Waiting for the live simulation</b><span>Start it in this folder with</span><code>python3 demo_live.py --real</code>
+      <span id="waitsrc"></span><span>The recorded replay works without it: <a href="demo_show_real.html">demo_show_real.html</a></span></div>
+  </div>
+  <div id="capbox">
+    <div id="segs"></div>
+    <div id="cap"></div>
+    <div id="capsub"></div>
+  </div>
+  <div id="side">
+    <div class="ctrs">
+      <div class="ctr us"><div class="n" id="nUs">0</div><div class="l">rewards from us</div><div class="l2" id="nUs2"></div></div>
+      <div class="ctr self"><div class="n" id="nSelf">0</div><div class="l">times it rewarded itself</div><div class="l2" id="nSelf2"></div></div>
+    </div>
+    <div class="gh">How much it values each object <span id="g1note"></span></div>
+    <canvas class="g" id="g1"></canvas>
+    <div class="gh">Reward signal (dopamine) <span id="g2note"></span></div>
+    <canvas class="g" id="g2"></canvas>
+    <div class="gh">What it has worked out so far <span id="lnote"></span></div>
+    <div id="learn"></div>
+    <div class="gh">Tests, learning off <span id="tnote"></span></div>
+    <div id="tests"></div>
+    <div id="fn"></div>
+  </div>
+  <div id="foot">
+    <button id="bPause">Pause</button>
+    <button id="bStep">Step</button>
+    <label>Speed <select id="speed"><option value="2">2 ticks/s</option><option value="4">4 ticks/s</option><option value="8">8 ticks/s</option><option value="16">16 ticks/s</option><option value="40">40 ticks/s</option><option value="0">as fast as it can</option></select></label>
+    <button id="bCut">Cut the self-reward loop</button>
+    <button id="bCmp">Compare with a loop-cut copy</button>
+    <button id="bSkip">Skip this stage</button>
+    <label>Place <select id="place"><option value="">nothing</option></select></label>
+    <button id="bRemove">Remove it</button>
+    <span class="sp"></span>
+    <button id="bSame">Same seed again</button>
+    <button id="bNew">New run</button>
+  </div>
+</div>
+<script type="text/plain" id="three-src">/*__THREE__*/</script>
+<script type="module">
+"use strict";
+const D = /*__DATA__*/null;
+
+// ============================================================ pacing / look (edit freely)
+const LIVE = {
+  cardSec: 2.4,        // title card on each new stage (wall-clock seconds)
+  flashSec: 0.7,       // line of sight brightens this long after dopamine
+  selfFrac: 0.02,      // a tick counts as "it rewarded itself" when ds > selfFrac x the largest sugar dopamine seen
+  thrFrac: 0.10,       // "worked out": value above thrFrac x the apple's value after reward training
+  maxTiles: 32,        // training photos shown in the montage
+  fallback: "http://localhost:8792",
+};
+
+const errEl = m => { const e = document.createElement("div"); e.id = "err"; e.textContent = m; document.getElementById("stage").appendChild(e); };
+let THREE;
+try {
+  const src = document.getElementById("three-src").textContent;
+  THREE = await import(URL.createObjectURL(new Blob([src], {type: "text/javascript"})));
+} catch (e) { errEl("Could not start three.js: " + e); throw e; }
+
+const Q = new URLSearchParams(location.search);
+const RECORD = Q.get("record") === "1";
+const PI = Math.PI;
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const US = "#a86a12", SELF = "#1f6e62", INK = "#1e1c18", INK2 = "#5d574c", INK3 = "#8c8577", RULE = "#c9c0ac", PAPER = "#efe9dc", PAPER2 = "#e6dfcf";
+// filled from the stream's hello (the shared 3D code reads D.colours 0..255, D.rooms, D.objR, ROOMS)
+D.colours = {}; D.rooms = {bounds: {x_min: -1.6, x_max: 1.6, y_min: -0.8, y_max: 2.4}, rooms: {}}; D.objR = 0.1;
+let ROOMS = {};
+
+//__SHARED3D__
+
+// ============================================================ live state (everything the page knows comes from ingest())
+let HELLO = null, NAMES = [], CAT = {};
+let H = [];            // compact per-tick history: {tick, st, di, ds, su, v, cv, cut}
+let MARKS = [];
+let STATE = {};
+let cur = null, prev = null, curAt = 0, interval = 125;
+let trainTiles = [];   // {img, su}
+let trail = [];
+let dirtyG = true, dirtySide = true;
+let maxDi = 1e-9, selfCount = 0;
+let card = null;       // {num, text, at}
+let firstSeen = {}, crossed = {};
+let lastFrameWall = 0;
+
+function resetAll(h) {
+  HELLO = h; NAMES = h.names; CAT = h.catalogue || {};
+  D.colours = Object.fromEntries(Object.entries(CAT).map(([n, c]) => [n, c.rgb.map(v => Math.round(v * 255))]));
+  D.rooms = h.rooms; ROOMS = h.rooms.rooms;
+  H = []; MARKS = []; trainTiles = []; trail = []; maxDi = 1e-9; selfCount = 0; firstSeen = {}; crossed = {};
+  cur = prev = null; card = null;
+  WORLD.reset();
+  for (const c of h.history || []) addCompact(c);
+  for (const m of h.marks || []) addMark(m, true);
+  STATE = h.state || {};
+  if (h.last) addFrame(h.last, true);
+  buildSegs(); buildLearn(); buildTests(); buildPlace(); setStatic();
+  if (H.length < 3 && cur) card = {st: cur.st, text: cur.cap, at: performance.now()};
+  dirtyG = dirtySide = true;
+  document.getElementById("wait").style.display = "none";
+}
+function addCompact(c) {
+  H.push(c);
+  if (c.di > maxDi) maxDi = c.di;
+  if (c.ds > LIVE.selfFrac * maxDi && c.ds > 0) selfCount++;
+  noteCrossing(c);
+}
+function appleRef() {
+  const m = MARKS.find(q => q.kind === "values" && q.st === "train");
+  const ia = NAMES.indexOf("apple");
+  if (m && ia >= 0) return m.v[ia];
+  let mx = 0; for (const c of H) if (ia >= 0) mx = Math.max(mx, c.v[ia]); return mx || 1;
+}
+function noteCrossing(c) {
+  const thr = LIVE.thrFrac * appleRef();
+  NAMES.forEach((n, i) => { if (crossed[n] == null && c.v[i] > thr && c.st !== "train") crossed[n] = c.st; });
+}
+function addMark(m, quiet) {
+  MARKS.push(m);
+  if (m.kind === "stage" && !quiet) card = {st: m.st, text: m.cap, at: performance.now()};
+  if (m.kind === "putdown" || m.kind === "stage") trail = [];
+  if (m.kind === "putdown") for (const o of m.ob || []) if (firstSeen[o[0]] == null) firstSeen[o[0]] = m.st;
+  if (m.kind === "values" && m.st === "train") { crossed = {}; for (const c of H) noteCrossing(c); }
+  dirtySide = true;
+}
+function addFrame(f, quiet) {
+  const now = performance.now();
+  if (!quiet && lastFrameWall) interval = lerp(interval, clamp(now - lastFrameWall, 16, 1500), 0.3);
+  lastFrameWall = now;
+  if (STATE.tps > 0) interval = Math.min(interval, 1000 / STATE.tps * 1.15);
+  prev = cur; cur = f; curAt = now;
+  if (!quiet) addCompact({tick: f.tick, st: f.st, di: f.di, ds: f.ds, su: f.su, v: f.v, cv: f.cmp ? f.cmp.v : null, cut: f.cut});
+  for (const n of f.seen || []) if (firstSeen[n] == null) firstSeen[n] = f.st;
+  if (f.k === "look" && f.img) { trainTiles.push({img: f.img, su: f.su}); if (trainTiles.length > LIVE.maxTiles) trainTiles.shift(); MONT_DIRTY = true; }
+  if (f.dog && f.k !== "look") { trail.push([f.dog[0], f.dog[1]]); if (trail.length > 4000) trail.shift(); }
+  if (f.di > 0) flash = {col: US, k: 1, at: now};
+  else if (f.ds > LIVE.selfFrac * maxDi && f.ds > 0) flash = {col: SELF, k: clamp(f.ds / Math.max(0.3, maxDi)), at: now};
+  if (f.dog && prev && prev.dog && Math.hypot(f.dog[0] - prev.dog[0], f.dog[1] - prev.dog[1]) > 0.25) prev = null;  // put down: no slide
+  pendingImg = f.img;
+  dirtyG = dirtySide = true;
+}
+
+// ---- THE single intake point: any source (SSE, a websocket, a saved log) calls ingest(type, data)
+function ingest(type, d) {
+  if (type === "hello") return resetAll(d);
+  if (!HELLO || (d.run != null && HELLO.run != null && d.run !== HELLO.run && type !== "state")) return;
+  if (type === "frame") addFrame(d);
+  else if (type === "mark") addMark(d);
+  else if (type === "state") { STATE = d; dirtySide = true; }
+}
+
+// ---- source: Server-Sent Events from demo_live.py (same origin first, then localhost:8792)
+let SERVER = Q.get("server") || D.server || "";
+let es = null;
+function connect(base) {
+  if (es) es.close();
+  SERVER = base;
+  document.getElementById("waitsrc").textContent = "Listening on " + (base || location.origin) + "/events";
+  es = new EventSource(base + "/events");
+  for (const t of ["hello", "frame", "mark", "state"]) es.addEventListener(t, e => { try { ingest(t, JSON.parse(e.data)); } catch (err) { console.error(err); } });
+  es.onopen = () => { connected = true; dirtySide = true; };
+  es.onerror = () => { connected = false; dirtySide = true;
+    if (!HELLO && base === "" && !Q.get("server")) connect(LIVE.fallback); };
+}
+let connected = false;
+function control(cmd) {
+  return fetch(SERVER + "/control", {method: "POST", body: JSON.stringify(cmd)}).then(r => r.json())
+    .then(j => { if (j.state) { STATE = j.state; dirtySide = true; } return j; }).catch(e => console.warn("control failed", e));
+}
+
+// ============================================================ 3D
+const stageEl = document.getElementById("stage"), worldEl = document.getElementById("world"), viewsEl = document.getElementById("views");
+const WW = 1250, WH = 850;
+let SCALE = 1;
+const renderer = new THREE.WebGLRenderer({canvas: document.getElementById("gl"), antialias: true, powerPreference: "high-performance"});
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 0.9;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+function fitStage() {
+  const s = Math.min(innerWidth / 1920, innerHeight / 1080); SCALE = s;
+  stageEl.style.transform = `translate(${(innerWidth - 1920 * s) / 2}px, ${(innerHeight - 1080 * s) / 2}px) scale(${s})`;
+  const px = Math.min(2, devicePixelRatio || 1) * s;
+  renderer.setPixelRatio(1); renderer.setSize(Math.round(WW * px), Math.round(WH * px), false);
+  const c = renderer.domElement; c.style.width = WW + "px"; c.style.height = WH + "px";
+  dirtyG = true;
+}
+let flash = null, pendingImg = null, MONT_DIRTY = false;
+
+// container lift: where something sitting inside / on it rests
+const LIFT = {mat: 0.008, bowl: 0.012, cup: 0.045, box: 0.14};
+class LiveWorld {
+  constructor() {
+    const sc = this.scene = new THREE.Scene();
+    sc.background = new THREE.Color(PAPER2); sc.fog = new THREE.Fog(PAPER2, 7, 15);
+    this.hemi = new THREE.HemisphereLight(0xfff4e2, 0x7d6c55, 1.35); sc.add(this.hemi);
+    const L = this.sun = new THREE.DirectionalLight(0xfff0da, 1.55);
+    L.position.set(1.6, 4.6, 2.0); L.target.position.set(0, 0, -0.8); L.castShadow = true;
+    L.shadow.mapSize.set(2048, 2048); Object.assign(L.shadow.camera, {left: -2.6, right: 2.6, top: 2.6, bottom: -2.6, near: 0.5, far: 12});
+    L.shadow.bias = -0.0005; L.shadow.normalBias = 0.02; L.shadow.radius = 5;
+    sc.add(L, L.target);
+    const fill = new THREE.DirectionalLight(0xe8eef5, 0.35); fill.position.set(-3, 2, 2); sc.add(fill);
+    this.rooms = {}; this.roomKey = null;
+    this.dog = makeDog(); sc.add(this.dog.root);
+    this.objs = {};
+    this.gazeM = new THREE.MeshBasicMaterial({color: new THREE.Color(INK), transparent: true, opacity: 0.3, depthWrite: false, toneMapped: false});
+    this.gaze = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 6, 1, true), this.gazeM); this.gaze.visible = false; sc.add(this.gaze);
+    this.trailGeo = new THREE.BufferGeometry(); this.trailGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3 * 4000), 3));
+    this.trail = new THREE.Line(this.trailGeo, new THREE.LineDashedMaterial({color: new THREE.Color(INK), dashSize: 0.025, gapSize: 0.018, transparent: true, opacity: 0.45}));
+    this.trail.frustumCulled = false; sc.add(this.trail);
+    this.camera = new THREE.PerspectiveCamera(38, WW / WH, 0.05, 40);
+    this.cam = null; this.gait = 0; this.labels = {};
+  }
+  reset() {
+    for (const k in this.objs) { this.scene.remove(this.objs[k]); }
+    this.objs = {};
+    for (const k in this.rooms) this.scene.remove(this.rooms[k]);
+    this.rooms = {}; this.roomKey = null; this.cam = null;
+  }
+  setRoom(key) {
+    if (!ROOMS[key] || this.roomKey === key) return;
+    if (this.roomKey) this.rooms[this.roomKey].visible = false;
+    if (!this.rooms[key]) { this.rooms[key] = buildRoom(key); this.scene.add(this.rooms[key]); }
+    this.rooms[key].visible = true; this.roomKey = key;
+    const L = this.rooms[key].userData.light; this.hemi.intensity = L.hemi; this.sun.intensity = L.sun;
+  }
+  obj(name) {
+    if (!this.objs[name]) { const r = (CAT[name] && CAT[name].r) || 0.1; const o = makeObject(name, false, r); this.scene.add(o); this.objs[name] = o; }
+    return this.objs[name];
+  }
+  frame(now, dt) {
+    const labels = [];
+    if (!cur) return labels;
+    this.setRoom(cur.room);
+    const a = prev ? clamp((now - curAt) / interval) : 1;
+    // ---- dog pose (interpolated between the last two ticks)
+    const dg = this.dog;
+    let x = 0, y = 0, h = PI / 2;
+    if (cur.dog) {
+      [x, y, h] = cur.dog;
+      if (prev && prev.dog) { let dh = h - prev.dog[2]; dh = Math.atan2(Math.sin(dh), Math.cos(dh));
+        x = lerp(prev.dog[0], x, a); y = lerp(prev.dog[1], y, a); h = prev.dog[2] + dh * a; }
+    }
+    dg.root.visible = !!cur.dog && cur.k !== "look";
+    dg.root.position.set(x, 0, -y); dg.root.rotation.y = h;
+    const moving = cur.cmd === "forward" && a < 1, turning = (cur.cmd === "left" || cur.cmd === "right") && a < 1;
+    if (moving || turning) this.gait += dt * 9;
+    const amp = moving ? 0.5 : turning ? 0.25 : 0;
+    dg.body.position.y = moving ? 0.003 * Math.abs(Math.sin(this.gait)) : 0;
+    dg.legs.forEach((Lg, i) => { const ph = this.gait * 2 + ((i === 0 || i === 3) ? 0 : PI);
+      Lg.hip.rotation.z = amp * Math.sin(ph) * (i < 2 ? 1 : -1); Lg.knee.rotation.z = (i < 2 ? -0.35 : 0.35); });
+    dg.coneM.opacity = 0.05; dg.edges.material.opacity = 0.22;
+    dg.root.updateMatrixWorld(true);
+    const hp = new THREE.Vector3(); dg.head.getWorldPosition(hp);
+    // ---- objects, nested (container first)
+    for (const k in this.objs) this.objs[k].visible = false;
+    const pos = {}, list = cur.k === "look" ? [] : (cur.obx || []);
+    for (const [n, ox, oy, r, inside] of list) {
+      const z = inside && pos[inside] ? pos[inside].z + (LIFT[inside] || 0.02) : 0;
+      pos[n] = {x: ox, y: oy, z, inside};
+      const m = this.obj(n); m.visible = true; m.position.set(ox, z, -oy);
+      if (n === "card") m.rotation.y = Math.atan2(-(x - ox), (y - oy)) + PI;
+    }
+    const vi = n => { const j = NAMES.indexOf(n); return j < 0 ? null : cur.v[j]; };
+    for (const [n, p] of Object.entries(pos)) {
+      const v = vi(n), top = p.z + ((CAT[n] && CAT[n].r) || 0.1) * (n === "mat" ? 0.1 : n === "bowl" ? 0.5 : 1.4) + 0.06;
+      labels.push({key: "o" + n, p: new THREE.Vector3(p.x, top, -p.y), html: n + (v == null ? "" : `<span class="v">${v.toFixed(2)}</span>`),
+        cls: "obj", dy: p.inside ? 26 : 0});
+    }
+    // ---- line of sight to the biggest thing it sees; brightens with dopamine (ochre = from us, green = from itself)
+    let target = null, best = 0;
+    for (const L of cur.look || []) if (pos[L.n] && L.s > best) { best = L.s; target = L.n; }
+    let k = 0, col = INK;
+    if (flash) { k = flash.k * (1 - clamp((now - flash.at) / 1000 / LIVE.flashSec)); col = flash.col; }
+    if (target && dg.root.visible) {
+      const p = pos[target], b = new THREE.Vector3(p.x, p.z + 0.06, -p.y), s = hp.clone(), d = b.sub(s), len = d.length();
+      this.gaze.visible = true; this.gaze.position.copy(s).addScaledVector(d, 0.5);
+      this.gaze.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize());
+      const r = 0.0022 * (1 + 1.6 * k); this.gaze.scale.set(r, len, r);
+      this.gazeM.color.set(INK).lerp(new THREE.Color(col), Math.min(1, k * 1.6)); this.gazeM.opacity = 0.28 + 0.62 * k;
+    } else this.gaze.visible = false;
+    // ---- trail of this put-down
+    const P = this.trailGeo.attributes.position, n = Math.min(4000, trail.length);
+    for (let i = 0; i < n; i++) P.setXYZ(i, trail[trail.length - n + i][0], 0.004, -trail[trail.length - n + i][1]);
+    if (n > 0 && cur.dog) { P.setXYZ(n - 1, x, 0.004, -y); }
+    this.trailGeo.setDrawRange(0, n); P.needsUpdate = true; this.trail.computeLineDistances(); this.trail.visible = n > 1 && dg.root.visible;
+    // ---- calm follow camera
+    const f = {tx: lerp(0, x, 0.4), ty: lerp(0.6, y, 0.35), dist: 2.75, az: 0.36, el: 0.6};
+    if (!this.cam) this.cam = Object.assign({}, f);
+    else { const q = 1 - Math.exp(-dt * 1.2); for (const key in f) this.cam[key] = lerp(this.cam[key], f[key], q); }
+    const c = this.cam, cam = this.camera, tgt = new THREE.Vector3(c.tx, 0.04, -c.ty);
+    cam.position.set(tgt.x + Math.sin(c.az) * Math.cos(c.el) * c.dist, tgt.y + Math.sin(c.el) * c.dist, tgt.z + Math.cos(c.az) * Math.cos(c.el) * c.dist);
+    cam.lookAt(tgt); cam.aspect = WW / WH; cam.updateProjectionMatrix();
+    return labels;
+  }
+}
+const WORLD = new LiveWorld();
+
+// one view: label layer + camera strip
+const view = document.createElement("div"); view.className = "view"; Object.assign(view.style, {left: 0, top: 0, width: WW + "px", height: WH + "px"});
+view.innerHTML = '<div class="vlab" id="vlab">fly brain</div><div class="cam"><canvas width="96" height="24"></canvas><span>what the brain sees</span></div>';
+viewsEl.appendChild(view);
+const camCv = view.querySelector(".cam canvas"); camCv.style.width = "288px"; camCv.style.height = "72px";
+const camCtx = camCv.getContext("2d");
+const _v = new THREE.Vector3(), LAB = {};
+function drawLabels(specs) {
+  const seen = new Set();
+  for (const s of specs) {
+    let el = LAB[s.key]; if (!el) { el = document.createElement("div"); view.appendChild(el); LAB[s.key] = el; }
+    if (el.className !== "lab " + s.cls) el.className = "lab " + s.cls;
+    if (el._h !== s.html) { el.innerHTML = s.html; el._h = s.html; }
+    _v.copy(s.p).project(WORLD.camera);
+    const px = (_v.x * 0.5 + 0.5) * WW, py = (-_v.y * 0.5 + 0.5) * WH - (s.dy || 0);
+    el.style.transform = `translate(${px.toFixed(1)}px, ${py.toFixed(1)}px) translate(-50%, -100%)`;
+    el.style.opacity = _v.z < 1 ? 1 : 0; seen.add(s.key);
+  }
+  for (const k in LAB) if (!seen.has(k)) LAB[k].style.opacity = 0;
+}
+function showImg(b64, ctx, w, h) {
+  const im = new Image(); im.onload = () => { ctx.imageSmoothingEnabled = false; ctx.drawImage(im, 0, 0, w, h); };
+  im.src = "data:image/png;base64," + b64;
+}
+
+// ---- training montage (the actual photos the brain was shown, in order)
+const montEl = document.getElementById("montage"), dimEl = document.getElementById("dim");
+function updateMontage() {
+  const on = cur && cur.k === "look";
+  montEl.style.opacity = on ? 1 : 0; dimEl.style.opacity = on ? 0.94 : 0;
+  if (!on || !MONT_DIRTY) return; MONT_DIRTY = false;
+  const grid = montEl.querySelector(".grid");
+  while (grid.children.length < trainTiles.length) {
+    const t = document.createElement("div"); t.className = "tile"; t.style.opacity = 1;
+    t.innerHTML = '<canvas width="96" height="24" style="width:192px;height:48px"></canvas><div class="tn"></div>'; grid.appendChild(t);
+  }
+  while (grid.children.length > trainTiles.length) grid.removeChild(grid.lastChild);
+  trainTiles.forEach((tt, i) => { const t = grid.children[i];
+    if (t._img !== tt.img) { t._img = tt.img; showImg(tt.img, t.querySelector("canvas").getContext("2d"), 96, 24); }
+    t.querySelector(".tn").innerHTML = tt.su ? '<span class="tk">sugar</span>' : "no reward";
+    t.classList.toggle("cur", i === trainTiles.length - 1); });
+  const nSu = H.filter(c => c.st === "train" && c.su).length, nAll = H.filter(c => c.st === "train").length;
+  montEl.querySelector(".ms").textContent = `Photo ${nAll}. Apple photos come with sugar (${nSu} so far); other photos get nothing.`;
+}
+
+// ============================================================ caption, segments, title card
+const segsEl = document.getElementById("segs");
+let SEGS = [];
+function shortTitle(k) { const t = (HELLO.titles || {})[k] || k; return t.split(":")[0].replace(/^Test.*/, "Test"); }
+function buildSegs() {
+  SEGS = [{keys: ["train"], label: "Reward training"}, {keys: ["check"], label: "Apple check"}]
+    .concat(HELLO.route.map(r => ({keys: [r], label: shortTitle(r)})))
+    .concat([{keys: (HELLO.tests || []).map(t => t[0]), label: "Tests"}]);
+  segsEl.innerHTML = SEGS.map((s, i) => `<div class="seg"><i><b></b></i><span>${i + 1} ${s.label}</span></div>`).join("");
+}
+function segIndex(st) { return SEGS.findIndex(s => s.keys.includes(st)); }
+function updateSegs() {
+  if (!cur) return;
+  const si = segIndex(cur.st);
+  [...segsEl.children].forEach((el, i) => {
+    let fr = i < si ? 1 : 0;
+    if (i === si) {
+      if (SEGS[i].keys.length > 1) { const ti = SEGS[i].keys.indexOf(cur.st); fr = (ti + (cur.put ? cur.put[0] / cur.put[1] : 0.5)) / SEGS[i].keys.length; }
+      else if (cur.st === "train") fr = clamp(H.filter(c => c.st === "train").length / 30);
+      else fr = cur.put ? (cur.put[0] - 0.5) / cur.put[1] : 0.5;
+    }
+    if (STATE.done) fr = 1;
+    el.classList.toggle("on", i === si); el.querySelector("b").style.width = (100 * clamp(fr)) + "%";
+  });
+}
+const cardEl = document.getElementById("card"), fadeEl = document.getElementById("fade");
+function updateCard(now) {
+  let o = 0;
+  if (card) { const u = (now - card.at) / 1000; o = u < 0.3 ? u / 0.3 : u < LIVE.cardSec ? 1 : 1 - (u - LIVE.cardSec) / 0.5;
+    if (o <= 0 && u > LIVE.cardSec) card = null; }
+  o = clamp(o);
+  if (card) { const i = segIndex(card.st); cardEl.querySelector(".num").textContent = i >= 0 ? String(i + 1) : "";
+    cardEl.querySelector(".t").textContent = card.text; }
+  cardEl.style.opacity = o; fadeEl.style.opacity = 0.85 * o;
+}
+const _txt = {};
+function setText(id, s, html) { s = String(s); if (_txt[id] !== s) { _txt[id] = s; const e = document.getElementById(id); if (html) e.innerHTML = s; else e.textContent = s; } }
+const pretty = s => s.replace(/_/g, " ");
+const grp = x => (Array.isArray(x) ? x : String(x).split("+")).join(" in ");
+function updateCaption() {
+  if (!cur) return;
+  setText("cap", cur.cap || "");
+  let sub = "";
+  const room = ROOMS[cur.room] ? ROOMS[cur.room].label : "";
+  if (cur.k === "look") sub = "Photos only, the dog is not walking yet.";
+  else if (cur.test) {
+    const r = cur.result || null;
+    sub = `${room}. Learning is off. It steers toward whatever it values most.`;
+    if (r) sub = `Reached first: ${r.first == null ? "neither, time ran out" : grp(r.first === "target" ? r.target : r.other)}.`;
+  } else {
+    const seen = [...new Set((cur.seen || []).concat((cur.look || []).map(L => L.n).filter(n => n && n !== "?")))].join(", ");
+    sub = `${room}. Put down ${cur.put ? cur.put[0] + " of " + cur.put[1] : ""}. ` + (seen ? "In view: " + seen + "." : "Nothing in view, it searches.");
+    if (cur.ate) sub = "It touched the apple" + (cur.su ? " and got sugar." : ".");
+  }
+  if (STATE.done) { const dm = MARKS.filter(m => m.kind === "done").pop();
+    sub = dm ? `Run finished. It reached the test's named target first in ${dm.passed} of ${dm.n_tests} tests.` : "Run finished."; }
+  setText("capsub", sub);
+}
+
+// ============================================================ side: counters, figures, lists
+function lineCol(n) { const c = D.colours[n] || [80, 80, 80], k = n === "cup" ? 0.62 : n === "box" ? 0.7 : n === "orange" ? 0.85 : 0.82;
+  return `rgb(${Math.round(c[0] * k)},${Math.round(c[1] * k)},${Math.round(c[2] * k)})`; }
+const FONT = (s, w = 400) => `${w} ${s}px system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif`;
+const g1 = document.getElementById("g1"), g2 = document.getElementById("g2");
+function fitCanvas(cv) {
+  const w = cv.clientWidth || 550, h = cv.clientHeight || 100, px = Math.min(2, devicePixelRatio || 1) * SCALE;
+  const W = Math.round(w * px), Hh = Math.round(h * px);
+  if (cv.width !== W || cv.height !== Hh) { cv.width = W; cv.height = Hh; }
+  const g = cv.getContext("2d"); g.setTransform(px, 0, 0, px, 0, 0); g.clearRect(0, 0, w, h); return {g, w, h};
+}
+function stageRuns() {  // [{st, a, b}] in tick order
+  const out = [];
+  for (const c of H) { const l = out[out.length - 1]; if (!l || l.st !== c.st) out.push({st: c.st, a: c.tick, b: c.tick}); else l.b = c.tick; }
+  return out;
+}
+function drawGraphs() {
+  const L = 34, Rm = 92;
+  {
+    const {g, w, h} = fitCanvas(g1), top = 22, bot = h - 20;
+    const t0 = H.length ? H[0].tick : 0, t1 = Math.max(t0 + 60, H.length ? H[H.length - 1].tick : 0);
+    const X = t => L + (w - L - Rm) * (t - t0) / Math.max(1, t1 - t0);
+    let vmax = 0.2; for (const c of H) for (const v of c.v) vmax = Math.max(vmax, v);
+    vmax = Math.ceil(vmax * 1.15 * 4) / 4;
+    const Y = v => bot - (bot - top) * clamp(v / vmax, -0.05, 1.05);
+    const runs = stageRuns();
+    g.font = FONT(11.5);
+    runs.forEach((r, i) => {
+      if (i % 2 === 1) { g.fillStyle = PAPER2; g.fillRect(X(r.a), top, X(r.b + 1) - X(r.a), bot - top); }
+      const lab = r.st === "train" ? "training" : r.st === "check" ? "check" : HELLO.route.includes(r.st) ? shortTitle(r.st).toLowerCase() : "test";
+      const wpx = X(r.b + 1) - X(r.a);
+      if (wpx > g.measureText(lab).width + 6) { g.fillStyle = INK3; g.fillText(lab, X(r.a) + 3, top - 7); }
+    });
+    g.strokeStyle = INK; g.lineWidth = 1; g.beginPath(); g.moveTo(L, top - 2); g.lineTo(L, bot); g.lineTo(w - Rm + 4, bot); g.stroke();
+    g.fillStyle = INK2; g.textAlign = "right";
+    const step = vmax > 2 ? 1 : vmax > 1 ? 0.5 : 0.25;
+    for (let v = 0; v <= vmax + 1e-9; v += step) { g.fillText(v.toFixed(2).replace(/0$/, ""), L - 5, Y(v) + 4); g.beginPath(); g.moveTo(L - 3, Y(v)); g.lineTo(L, Y(v)); g.stroke(); }
+    g.textAlign = "left"; g.fillText("tick " + t1, w - Rm - 40, bot + 15);
+    const thr = LIVE.thrFrac * appleRef();
+    if (MARKS.some(m => m.kind === "values" && m.st === "train")) {
+      g.setLineDash([2, 3]); g.strokeStyle = INK3; g.beginPath(); g.moveTo(L, Y(thr)); g.lineTo(w - Rm, Y(thr)); g.stroke(); g.setLineDash([]);
+    }
+    const ends = [];
+    const stepN = Math.max(1, Math.floor(H.length / 1400));
+    NAMES.forEach((n, j) => {
+      if (firstSeen[n] == null && !H.some(c => c.v[j] > 0.05)) return;
+      for (const dashed of [false, true]) {
+        if (dashed && !H.some(c => c.cv)) continue;
+        g.strokeStyle = lineCol(n); g.lineWidth = dashed ? 1.2 : 1.8; g.setLineDash(dashed ? [4, 3] : []); g.beginPath();
+        let started = false;
+        for (let i = 0; i < H.length; i += stepN) { const c = H[i], v = dashed ? (c.cv ? c.cv[j] : null) : c.v[j];
+          if (v == null) { started = false; continue; }
+          if (!started) { g.moveTo(X(c.tick), Y(v)); started = true; } else g.lineTo(X(c.tick), Y(v)); }
+        const lc = H[H.length - 1]; if (lc && !dashed) { g.lineTo(X(lc.tick), Y(lc.v[j])); ends.push({n, y: Y(lc.v[j]), v: lc.v[j]}); }
+        g.stroke(); g.setLineDash([]);
+      }
+    });
+    ends.sort((a, b) => a.y - b.y); for (let i = 1; i < ends.length; i++) if (ends[i].y < ends[i - 1].y + 13) ends[i].y = ends[i - 1].y + 13;
+    g.font = FONT(12.5);
+    for (const e of ends) { g.fillStyle = lineCol(e.n); g.fillText(`${e.n} ${e.v.toFixed(2)}`, w - Rm + 8, e.y + 4); }
+    setText("g1note", H.some(c => c.cv) ? "dashed: loop-cut copy" : (MARKS.some(m => m.kind === "values" && m.st === "train") ? "dotted: 10% of the apple" : ""));
+  }
+  {
+    const {g, w, h} = fitCanvas(g2), top = 6, bot = h - 16;
+    const t0 = H.length ? H[0].tick : 0, t1 = Math.max(t0 + 60, H.length ? H[H.length - 1].tick : 0);
+    const X = t => L + (w - L - Rm) * (t - t0) / Math.max(1, t1 - t0);
+    let m = 0.1; for (const c of H) m = Math.max(m, c.di + c.ds);
+    const S = v => (bot - top) * clamp(v / m);
+    const bw = Math.max(1, Math.min(2, (w - L - Rm) / Math.max(1, t1 - t0)));
+    for (const c of H) {
+      const x = X(c.tick), hu = S(c.di), hs = S(c.ds);
+      if (hu > 0.3) { g.fillStyle = US; g.fillRect(x - bw / 2, bot - hu, bw, hu); }
+      if (hs > 0.3) { g.fillStyle = SELF; g.fillRect(x - bw / 2, bot - hu - hs, bw, hs); }
+    }
+    g.strokeStyle = INK; g.lineWidth = 1; g.beginPath(); g.moveTo(L, bot); g.lineTo(w - Rm + 4, bot); g.stroke();
+    g.font = FONT(12.5); g.fillStyle = US; g.fillText("from us", w - Rm + 8, top + 12); g.fillStyle = SELF; g.fillText("from itself", w - Rm + 8, top + 28);
+  }
+}
+const learnEl = document.getElementById("learn"), testsEl = document.getElementById("tests");
+function buildLearn() {
+  learnEl.innerHTML = NAMES.map(n => `<div class="lr"><span class="dot" style="background:${lineCol(n)}"></span><span class="nm">${n}</span><span class="st" id="ls_${n}"></span><span class="bs" id="lv_${n}"></span></div>`).join("");
+}
+function buildTests() {
+  testsEl.innerHTML = (HELLO.tests || []).map(t => `<div class="tr"><span class="nm">${t[1].join(" in ")} or ${t[2].join(" in ")}</span><span class="rs" id="tr_${t[0]}"></span></div>`).join("");
+}
+function buildPlace() {
+  document.getElementById("place").innerHTML = '<option value="">nothing</option>' + Object.keys(CAT).map(n => `<option value="${n}">${n}</option>`).join("");
+}
+function roomOf(st) { return ROOMS[(MARKS.find(m => m.kind === "stage" && m.st === st) || {}).room] ? ROOMS[(MARKS.find(m => m.kind === "stage" && m.st === st)).room].label.toLowerCase() : st; }
+function updateSide() {
+  if (!cur) return;
+  const k = cur.cnt || {};
+  setText("nUs", k.sugar ?? 0); setText("nUs2", "sugar, the only reward we give");
+  setText("nSelf", selfCount); setText("nSelf2", k.self_frac != null ? `${Math.round(100 * k.self_frac)}% of all dopamine so far` : "");
+  const thr = LIVE.thrFrac * appleRef(), hasRef = MARKS.some(m => m.kind === "values" && m.st === "train");
+  NAMES.forEach((n, j) => {
+    const v = cur.v[j];
+    let s = "not shown yet", cls = "st";
+    if (n === "apple" && H.some(c => c.su)) { s = "worth something, we gave sugar with it"; cls = "st y a"; }
+    else if (hasRef && v > thr) { s = "worth something, worked out by itself" + (crossed[n] ? " in the " + roomOf(crossed[n]) : ""); cls = "st y c"; }
+    else if (firstSeen[n] != null) s = "shown, not valued";
+    const el = document.getElementById("ls_" + n); if (el && el.textContent !== s) { el.textContent = s; el.className = cls; }
+    setText("lv_" + n, v.toFixed(2) + (cur.cmp ? "  cut " + cur.cmp.v[j].toFixed(2) : ""));
+  });
+  for (const t of HELLO.tests || []) {
+    const r = MARKS.find(m => m.kind === "test_result" && m.test === t[0]);
+    let s = "", on = false;
+    if (r) { s = r.first == null ? "reached neither" : "went to the " + grp(r.first === "target" ? r.target : r.other); on = true; }
+    else if (cur.test === t[0]) s = "running";
+    const el = document.getElementById("tr_" + t[0]); if (el) { if (el.textContent !== s) el.textContent = s; el.className = "rs" + (on ? " on" : ""); }
+  }
+  // status, buttons
+  const w = HELLO.wiring || {};
+  setText("status", `${connected ? "Live" : "Disconnected"}, run ${HELLO.run}, seed ${HELLO.seed}<br>tick ${cur.tick}, ${STATE.paused ? "paused" : (STATE.tps ? STATE.tps + " ticks/s" : "full speed")}${STATE.cut ? ", loop cut" : ""}`, true);
+  setText("vlab", cur.cut ? "fly brain, self-reward loop cut" : "fly brain");
+  setText("bPause", STATE.paused ? "Resume" : "Pause");
+  setText("bCut", STATE.cut ? "Restore the self-reward loop" : "Cut the self-reward loop");
+  setText("bCmp", STATE.compare ? "Stop comparing" : "Compare with a loop-cut copy");
+  const sp = document.getElementById("speed"); if (document.activeElement !== sp) sp.value = String(STATE.tps ?? 8);
+}
+function setStatic() {
+  const w = HELLO.wiring || {};
+  setText("subtitle", w.source && /FlyWire/.test(w.source) ? "Simulated dog, real fly wiring (FlyWire v783), learning as you watch" : "Simulated dog, synthetic fly-like wiring, learning as you watch");
+  const fn = document.getElementById("fn");
+  fn.textContent = `Computed now by demo_live.py, nothing is precomputed or scripted. Seed ${HELLO.seed}, ${HELLO.variant} variant. ` +
+    `A value is the brain's response to the object seen alone at 0.5 m; sugar = 1. ` +
+    `"Worked out" means above ${Math.round(LIVE.thrFrac * 100)}% of the apple's value after reward training. Rooms are scenery; the brain sees only its camera strip.`;
+}
+
+// ============================================================ controls
+const $ = id => document.getElementById(id);
+$("bPause").onclick = () => control({cmd: "toggle"});
+$("bStep").onclick = () => control({cmd: "step", n: 1});
+$("speed").onchange = e => control({cmd: "speed", tps: +e.target.value});
+$("bCut").onclick = () => control({cmd: "cut", on: !STATE.cut});
+$("bCmp").onclick = () => control({cmd: "compare", on: !STATE.compare});
+$("bSkip").onclick = () => control({cmd: "skip"});
+$("bNew").onclick = () => control({cmd: "restart"});
+$("bSame").onclick = () => control({cmd: "restart", seed: HELLO ? HELLO.seed : undefined});
+$("bRemove").onclick = () => { const n = $("place").value; if (n) control({cmd: "remove", name: n}); };
+$("place").onchange = () => view.classList.toggle("placing", !!$("place").value);
+const ray = new THREE.Raycaster(), floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+view.addEventListener("click", ev => {
+  const n = $("place").value; if (!n) return;
+  const r = view.getBoundingClientRect();
+  const nx = (ev.clientX - r.left) / r.width * 2 - 1, ny = -((ev.clientY - r.top) / r.height * 2 - 1);
+  ray.setFromCamera(new THREE.Vector2(nx, ny), WORLD.camera);
+  const p = new THREE.Vector3(); if (!ray.ray.intersectPlane(floorPlane, p)) return;
+  const B = D.rooms.bounds;
+  control({cmd: "place", name: n, x: +clamp(p.x, B.x_min + 0.1, B.x_max - 0.1).toFixed(3), y: +clamp(-p.z, B.y_min + 0.1, B.y_max - 0.1).toFixed(3)});
+});
+addEventListener("keydown", e => {
+  if (e.target.tagName === "SELECT") return;
+  if (e.code === "Space") { e.preventDefault(); control({cmd: "toggle"}); }
+  else if (e.key === "s" || e.key === "ArrowRight") control({cmd: "step", n: 1});
+  else if (e.key === "x") control({cmd: "cut", on: !STATE.cut});
+  else if (e.key === "c") control({cmd: "compare", on: !STATE.compare});
+  else if (e.key === "n") control({cmd: "skip"});
+  else if (e.key === "R") control({cmd: "restart", seed: HELLO ? HELLO.seed : undefined});
+  else if (e.key === "r") control({cmd: "restart"});
+  else if (e.key === "h") $("foot").classList.toggle("pin");
+});
+if (RECORD) document.body.classList.add("rec");
+
+// ============================================================ loop
+let lastNow = performance.now(), gFrame = 0;
+function loop(now) {
+  const dt = Math.min(0.1, (now - lastNow) / 1000); lastNow = now;
+  if (HELLO) try {
+    const labels = WORLD.frame(now, dt);
+    renderer.setScissorTest(false); renderer.setViewport(0, 0, renderer.domElement.width, renderer.domElement.height);
+    renderer.render(WORLD.scene, WORLD.camera);
+    drawLabels(labels);
+    if (pendingImg) { showImg(pendingImg, camCtx, 96, 24); pendingImg = null; }
+    updateMontage(); updateCard(now); updateSegs(); updateCaption();
+    if (dirtySide) { dirtySide = false; updateSide(); }
+    if (dirtyG && (gFrame++ % 2 === 0)) { dirtyG = false; drawGraphs(); }
+  } catch (e) { console.error(e); if (!loop._shown) { loop._shown = 1; errEl("Page error: " + e.message); } }
+  requestAnimationFrame(loop);
+}
+addEventListener("resize", fitStage);
+fitStage();
+connect(SERVER);
+requestAnimationFrame(loop);
+window.__live = {ingest, control, get state() { return {STATE, cur, H: H.length, MARKS: MARKS.length}; }};
+</script>
+</body>
+</html>
+"""
+
+TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Self-rewarding fly brain</title>
+<style>
+/* Field-notebook identity: warm paper, ink, two earthy accents (ochre = reward from us, verdigris = reward from itself).
+   Serif for words, mono for numbers and labels. Thin rules, no cards, no shadows. */
+:root { --paper:#efe9dc; --paper2:#e6dfcf; --ink:#1e1c18; --ink2:#5d574c; --ink3:#8c8577; --rule:#c9c0ac;
+  --us:#a86a12; --self:#1f6e62; --sans:system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif; --serif:var(--sans); --mono:var(--sans); }
+* { box-sizing:border-box; }
+html, body { margin:0; height:100%; background:var(--paper); overflow:hidden; color:var(--ink); font-family:var(--serif);
+  -webkit-font-smoothing:antialiased; font-variant-numeric:tabular-nums; }
+#stage { position:absolute; left:0; top:0; width:1920px; height:1080px; transform-origin:0 0; background:var(--paper); }
+#top { position:absolute; left:40px; top:26px; right:40px; height:64px; display:flex; justify-content:space-between; align-items:flex-start;
+  border-bottom:1px solid var(--ink); }
+.title { font-size:36px; font-weight:600; letter-spacing:-0.2px; line-height:1; }
+.sub { font-family:var(--mono); font-size:14px; color:var(--ink2); margin-top:9px; letter-spacing:0.1px; }
+.sub b { color:var(--ink); font-weight:600; }
+.sub .a { color:var(--us); } .sub .c { color:var(--self); }
+#pick { display:flex; gap:22px; align-items:center; font-family:var(--mono); font-size:14px; color:var(--ink2); padding-top:4px; }
+#pick label { display:flex; gap:8px; align-items:center; }
+select { font-family:var(--mono); font-size:14px; color:var(--ink); background:transparent; border:0; border-bottom:1px solid var(--ink2); border-radius:0; padding:2px 2px; }
+#world { position:absolute; left:40px; top:110px; width:1250px; height:850px; overflow:hidden; background:var(--paper2); outline:1px solid var(--ink); }
+#gl { position:absolute; left:0; top:0; width:1250px; height:850px; display:block; }
+#fade { position:absolute; inset:0; background:var(--paper); opacity:0; pointer-events:none; }
+.view { position:absolute; overflow:hidden; pointer-events:none; }
+.vlab { position:absolute; left:16px; top:12px; font-family:var(--mono); font-size:15px; color:var(--ink); background:rgba(239,233,220,0.86); padding:3px 7px; }
+.vlab small { font-size:15px; color:var(--ink2); margin-left:8px; }
+.vsep { position:absolute; top:0; bottom:0; width:1px; background:var(--ink); }
+.cam { position:absolute; right:16px; top:12px; text-align:right; background:rgba(239,233,220,0.86); padding:6px 7px 4px; }
+.cam canvas { display:block; image-rendering:pixelated; image-rendering:crisp-edges; outline:1px solid var(--ink); background:#888; }
+.cam span { display:block; font-family:var(--mono); font-size:13px; color:var(--ink2); margin-top:4px; }
+.ff { position:absolute; left:16px; top:46px; font-family:var(--mono); font-size:14px; color:var(--ink2); background:rgba(239,233,220,0.86); padding:2px 7px; opacity:0; }
+.lab { position:absolute; left:0; top:0; white-space:nowrap; transform:translate(-50%,-100%); font-family:var(--mono); font-size:16px; color:var(--ink);
+  font-weight:500; will-change:transform,opacity; padding-bottom:22px; }
+.lab::after { content:""; position:absolute; left:50%; bottom:2px; height:18px; border-left:1px solid var(--ink); opacity:0.7; }
+.lab .v { color:var(--ink2); margin-left:6px; }
+.lab.dog { padding-bottom:0; } .lab.dog::after { display:none; }
+.lab.us { color:var(--us); } .lab.self { color:var(--self); } .lab.mute { color:var(--ink2); }
+.verdict { position:absolute; left:16px; bottom:12px; font-family:var(--mono); font-size:16px; color:var(--ink); background:rgba(239,233,220,0.9); padding:4px 8px; opacity:0; white-space:nowrap; }
+.verdict.yes { color:var(--self); }
+#card { position:absolute; left:0; right:0; top:0; bottom:0; pointer-events:none; display:flex; align-items:center; justify-content:center; opacity:0; }
+#card .txt { position:relative; font-size:50px; font-weight:500; letter-spacing:-0.3px; }
+#card .num { font-family:var(--mono); font-size:22px; color:var(--ink2); margin-right:18px; vertical-align:middle; }
+#capbox { position:absolute; left:40px; top:972px; width:1250px; height:100px; }
+#segs { display:flex; gap:0; height:22px; align-items:flex-end; border-bottom:1px solid var(--rule); }
+.seg { flex:1; height:22px; position:relative; cursor:pointer; }
+.seg i { position:absolute; left:0; right:0; bottom:-1px; height:2px; }
+.seg i b { position:absolute; left:0; top:0; bottom:0; width:0; background:var(--ink); }
+.seg span { position:absolute; left:0; top:0; font-family:var(--mono); font-size:13px; color:var(--ink3); white-space:nowrap; }
+.seg.on span { color:var(--ink); }
+#cap { font-size:30px; margin-top:10px; line-height:1.15; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#cap.long { font-size:26px; white-space:normal; line-height:1.2; margin-top:9px; }
+#capsub { font-family:var(--mono); font-size:15px; color:var(--ink2); margin-top:8px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#capsub b { color:var(--ink); font-weight:500; }
+#capsub .ffb { color:var(--ink2); margin-left:4px; }
+#side { position:absolute; left:1330px; top:110px; width:550px; height:950px; display:flex; flex-direction:column; }
+.ctrs { display:flex; gap:0; border-bottom:1px solid var(--rule); padding-bottom:10px; }
+.ctr { flex:1; }
+.ctr .n { font-family:var(--mono); font-size:40px; line-height:1; font-variant-numeric:tabular-nums; }
+.ctr .l { font-size:17px; color:var(--ink2); margin-top:6px; }
+.ctr .l2 { font-family:var(--mono); font-size:12.5px; color:var(--ink3); margin-top:3px; min-height:16px; }
+.ctr.us .n { color:var(--us); } .ctr.self .n { color:var(--self); }
+.gh { font-size:19px; margin:16px 0 2px; display:flex; justify-content:space-between; align-items:baseline; }
+.gh span { font-family:var(--mono); font-size:12.5px; color:var(--ink3); }
+canvas.g { display:block; width:550px; cursor:crosshair; }
+#g1 { height:330px; } #g2 { height:140px; }
+#side.tight #g1 { height:280px; } #side.tight #g2 { height:120px; }
+#learn { margin-top:4px; border-top:1px solid var(--rule); }
+.lr { display:flex; align-items:center; gap:10px; height:30px; font-size:17px; border-bottom:1px solid var(--paper2); }
+.lr .dot { width:10px; height:10px; flex:none; }
+.lr .nm { width:52px; }
+.lr .st { font-family:var(--mono); font-size:13.5px; color:var(--ink3); flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.lr .st.y { color:var(--ink); } .lr .st.y.c { color:var(--self); } .lr .st.y.a { color:var(--us); }
+.lr .bs { font-family:var(--mono); font-size:12.5px; color:var(--ink3); white-space:nowrap; }
+#fn { margin-top:auto; font-family:var(--mono); font-size:12.5px; line-height:1.45; color:var(--ink2); border-top:1px solid var(--rule); padding-top:6px; }
+#fn .netnote { margin-top:4px; }
+#foot { position:absolute; left:0; right:0; bottom:0; height:34px; padding:0 40px; display:flex; align-items:center; gap:14px; background:var(--paper);
+  border-top:1px solid var(--rule); font-family:var(--mono); font-size:13px; color:var(--ink3); opacity:0; transition:opacity .2s; }
+#foot:hover { opacity:1; }
+#foot button { font:inherit; color:var(--ink); background:transparent; border:0; border-bottom:1px solid var(--ink2); padding:0 2px; cursor:pointer; }
+#foot input[type=range] { flex:1; accent-color:#5d574c; }
+#tm { font-variant-numeric:tabular-nums; min-width:92px; text-align:right; }
+body.rec #foot, body.rec #pick { display:none; }
+body.rec, body.rec * { cursor:none !important; }
+#err { position:absolute; left:40px; top:120px; color:#9b2b1a; font-family:var(--mono); font-size:16px; white-space:pre-wrap; }
+#dim { position:absolute; inset:0; background:rgba(239,233,220,0.9); opacity:0; pointer-events:none; }
+#montage { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; opacity:0; pointer-events:none; }
+#montage .mh { font-size:30px; margin-bottom:6px; }
+#montage .ms { font-family:var(--mono); font-size:15px; color:var(--ink2); margin-bottom:20px; }
+#montage .ms b { color:var(--us); font-weight:500; font-variant-numeric:tabular-nums; }
+#montage .grid { display:grid; gap:12px 28px; }
+.tile { position:relative; opacity:0; display:flex; align-items:center; gap:14px; }
+.tile canvas { display:block; image-rendering:pixelated; image-rendering:crisp-edges; outline:1px solid var(--ink3); }
+.tile .tn { font-family:var(--mono); font-size:13.5px; color:var(--ink2); width:120px; }
+.tile .tk { color:var(--us); display:block; }
+.tile.cur canvas { outline:2px solid var(--us); }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="top">
+    <div>
+      <div class="title">Self-rewarding fly brain</div>
       <div class="sub" id="subtitle"></div>
     </div>
     <div id="pick">
       <label>Compare with <select id="cmp">
-        <option value="none">— none —</option>
+        <option value="none">Nothing</option>
         <option value="cut">Same brain, self-reward loop cut</option>
         <option value="net">Standard neural network (same size)</option>
       </select></label>
@@ -678,7 +1319,6 @@ body.rec, body.rec * { cursor:none !important; }
   <div id="world">
     <canvas id="gl"></canvas>
     <div id="views"></div>
-    <div id="vign"></div>
     <div id="dim"></div>
     <div id="montage"><div class="mh">Reward training</div><div class="ms"></div><div class="grid"></div></div>
     <div id="card"><div class="band"></div><div class="txt"><span class="num"></span><span class="t"></span></div></div>
@@ -708,7 +1348,7 @@ body.rec, body.rec * { cursor:none !important; }
     <input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Timeline">
     <span id="tm">0.0 s</span>
     <select id="speed" aria-label="Speed"><option>0.5</option><option selected>1</option><option>2</option><option>4</option></select>
-    <span>Space play · R restart · 1–5 steps · C compare · E room · ←/→ seek</span>
+    <span>Space play, R restart, 1 to 5 steps, C compare, E room, arrows seek</span>
   </div>
 </div>
 <script type="text/plain" id="three-src">/*__THREE__*/</script>
@@ -753,7 +1393,8 @@ const eOut = x => 1 - Math.pow(1 - clamp(x), 3);
 const eIO = x => { x = clamp(x); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
 const bump = (x) => { x = clamp(x); return Math.sin(PI * x); };
 const rgbCss = n => "rgb(" + D.colours[n].join(",") + ")";
-const AMBER = "#ffab2e", CYAN = "#3fe0ff";
+const US = "#a86a12", SELF = "#1f6e62", INK = "#1e1c18", INK2 = "#5d574c", INK3 = "#8c8577", RULE = "#c9c0ac", PAPER = "#efe9dc", PAPER2 = "#e6dfcf";
+const AMBER = US, CYAN = SELF;
 const OBJ_ALL = Object.keys(D.colours);
 
 // ============================================================ static text
@@ -762,7 +1403,7 @@ const STAGES = {
           sub: "A robot dog driven by a model of the fruit-fly brain. Nothing has any value to it yet."},
   teach: {n: 2, card: "We reward it once", cap: "We reward it once: apple + sugar.", sub: "The only reward we ever give it"},
   A: {n: 3, card: "It sees the bowl, then the apple", cap: "Red bowl, then the apple. No reward.",
-      sub: "Watch for cyan: dopamine the brain fires on its own"},
+      sub: "Green ticks: dopamine the brain fires on its own"},
   B: {n: 4, card: "The apple is gone", cap: "Blue card, then the empty bowl. No apple, no reward.", sub: "The apple is not here"},
   ctrl: {n: 4, card: "A box nobody cares about", cap: "A green box on its own. No reward.", sub: "Nothing ever follows it"},
   test_card: {n: 5, card: "Which one does it walk to?", cap: "Blue card, or a yellow cup it has never seen?",
@@ -772,7 +1413,7 @@ const STAGES = {
 };
 if (D.source === "together") Object.assign(STAGES, {
   teach: {n: 2, card: "We teach it one thing", cap: "First we teach it one thing: apples are good.", sub: "", montage: true},
-  A: {n: 3, card: "The apple sits next to a bowl", cap: "Now the apple sits next to a bowl. No reward.", sub: "Watch for cyan: dopamine the brain fires on its own",
+  A: {n: 3, card: "The apple sits next to a bowl", cap: "Now the apple sits next to a bowl. No reward.", sub: "Green ticks: dopamine the brain fires on its own",
       learnedCap: ["bowl", "It learns to like the bowl."]},
   B: {n: 4, card: "The apple is gone", cap: "The bowl next to a card. No apple, no reward.", sub: "The apple is not here",
       learnedCap: ["card", "It learns to like the card."]},
@@ -1001,6 +1642,7 @@ function runState(r, t) {
 // stage-end "not learned" notes (contrast on runs where the stage's target never crossed)
 const STAGE_TARGET = {teach: "apple", A: "bowl", B: "card"};
 
+//<<SHARED3D
 // ============================================================ three.js: shared assets
 const glowTex = (() => {
   const c = document.createElement("canvas"); c.width = c.height = 128;
@@ -1189,7 +1831,7 @@ function buildRoom(key) {
   const R = ROOMS[key], B = D.rooms.bounds, g = new THREE.Group();
   const W = B.x_max - B.x_min, H = B.y_max - B.y_min, cx = (B.x_max + B.x_min) / 2, cy = (B.y_max + B.y_min) / 2;
   const ft = floorTex(R.floor.kind, R.floor.rgb); ft.repeat.set(W / (R.floor.kind === "tile" ? 1.2 : 1.6), H / (R.floor.kind === "tile" ? 1.2 : 1.6));
-  const floor = mesh(new THREE.BoxGeometry(W, 0.08, H), [mat(0x1b1d22), mat(0x1b1d22), new THREE.MeshStandardMaterial({map: ft, roughness: R.floor.kind === "tile" ? 0.45 : 0.85}), mat(0x1b1d22), mat(0x15171b), mat(0x15171b)], false, true);
+  const floor = mesh(new THREE.BoxGeometry(W, 0.08, H), [mat(0x8a7f6c), mat(0x8a7f6c), new THREE.MeshStandardMaterial({map: ft, roughness: R.floor.kind === "tile" ? 0.45 : 0.85}), mat(0x8a7f6c), mat(0x7b715f), mat(0x7b715f)], false, true);
   floor.position.set(cx, -0.04, -cy); g.add(floor);
   const wallM = mat(rgbHex(R.wall_rgb).getHex(), {roughness: 0.95}), trim = mat(rgbHex(R.wall_rgb, 0.8).getHex());
   const outdoor = R.floor.kind === "grass";
@@ -1210,10 +1852,10 @@ function buildRoom(key) {
       box(g, 0.03, 0.05, H, wallM, xx, cy, 0.42); }
   }
   if (key === "living_room") {  // a round rug (decor) under the working area
-    const rug = mesh(new THREE.CylinderGeometry(1.0, 1.0, 0.008, 48), mat(0x4a4540, {roughness: 1}), false, true); rug.position.set(0, 0.004, -0.55); g.add(rug);
+    const rug = mesh(new THREE.CylinderGeometry(1.0, 1.0, 0.008, 48), mat(0xa89a82, {roughness: 1}), false, true); rug.position.set(0, 0.004, -0.55); g.add(rug);
   }
   for (const f of R.furniture) buildFurniture(g, f);
-  g.userData.light = outdoor ? {hemi: 1.25, sun: 2.6, sky: 0xcfe3ff, grd: 0x3d5130, bg: 0x0b1016} : {hemi: 1.15, sun: 2.1, sky: 0xe9eef7, grd: 0x30261c, bg: 0x090b0f};
+  g.userData.light = outdoor ? {hemi: 1.5, sun: 1.9} : {hemi: 1.35, sun: 1.55};
   return g;
 }
 
@@ -1259,13 +1901,12 @@ function makeDog() {
 }
 
 // ============================================================ the objects (sim colours; footprint radius OBJ_R)
-function makeObject(name, ghost) {
+function makeObject(name, ghost, R = D.objR) {
   const g = new THREE.Group(), col = rgbHex(D.colours[name].map(c => c / 255));
   const M = ghost ? new THREE.MeshBasicMaterial({color: col, transparent: true, opacity: 0.22, depthWrite: false, wireframe: false})
                   : new THREE.MeshStandardMaterial({color: col, roughness: 0.42, metalness: 0.0});
   const M2 = ghost ? M : new THREE.MeshStandardMaterial({color: rgbHex(D.colours[name].map(c => c / 255), 0.7), roughness: 0.6});
   const add = (geo, m, x, y, z) => { const o = new THREE.Mesh(geo, m); o.position.set(x, y, z); o.castShadow = !ghost; o.receiveShadow = !ghost; g.add(o); return o; };
-  const R = D.objR;
   if (name === "apple") {
     const a = add(new THREE.SphereGeometry(R * 0.78, 32, 24), M, 0, R * 0.72, 0); a.scale.set(1, 0.9, 1);
     add(new THREE.CylinderGeometry(0.004, 0.006, 0.05, 6), ghost ? M : mat(0x4a3322), 0, R * 1.42 + 0.012, 0);
@@ -1281,6 +1922,11 @@ function makeObject(name, ghost) {
     add(new THREE.CylinderGeometry(R * 0.62, R * 0.52, 0.11, 32, 1, true), ghost ? M : new THREE.MeshStandardMaterial({color: col, roughness: 0.3, side: THREE.DoubleSide}), 0, 0.055, 0);
     add(new THREE.CylinderGeometry(R * 0.52, R * 0.52, 0.006, 32), M2, 0, 0.003, 0);
     const h = add(new THREE.TorusGeometry(0.03, 0.007, 8, 20, PI), M, R * 0.6, 0.06, 0); h.rotation.z = -PI / 2;
+  } else if (name === "orange") {
+    add(new THREE.SphereGeometry(R * 0.95, 28, 20), M, 0, R * 0.95, 0);
+    add(new THREE.CylinderGeometry(0.004, 0.004, 0.008, 6), ghost ? M : mat(0x4f5a2a), 0, R * 1.9 + 0.003, 0);
+  } else if (name === "mat") {
+    add(new THREE.BoxGeometry(R * 2, 0.008, R * 1.5), M, 0, 0.004, 0);
   } else {
     add(new THREE.BoxGeometry(R * 1.4, R * 1.4, R * 1.4), M, 0, R * 0.7, 0);
   }
@@ -1301,41 +1947,34 @@ function sprite(color, size) {
   s.scale.set(size, size, 1); s.visible = false; return s;
 }
 
+//SHARED3D>>
 // ============================================================ a world = one run's 3D scene
 class World {
   constructor(run) {
     this.run = run;
     const sc = this.scene = new THREE.Scene();
-    sc.background = new THREE.Color(0x090b0f);
-    this.hemi = new THREE.HemisphereLight(0xe9eef7, 0x30261c, 1.1); sc.add(this.hemi);
-    const L = this.sun = new THREE.DirectionalLight(0xfff0dc, 2.0);
-    L.position.set(1.8, 4.5, 1.6); L.target.position.set(0, 0, -0.8); L.castShadow = true;
+    sc.background = new THREE.Color(PAPER2);
+    sc.fog = new THREE.Fog(PAPER2, 7, 15);
+    this.hemi = new THREE.HemisphereLight(0xfff4e2, 0x7d6c55, 1.35); sc.add(this.hemi);
+    const L = this.sun = new THREE.DirectionalLight(0xfff0da, 1.55);
+    L.position.set(1.6, 4.6, 2.0); L.target.position.set(0, 0, -0.8); L.castShadow = true;
     L.shadow.mapSize.set(2048, 2048); Object.assign(L.shadow.camera, {left: -2.6, right: 2.6, top: 2.6, bottom: -2.6, near: 0.5, far: 12});
-    L.shadow.bias = -0.0005; L.shadow.normalBias = 0.02; L.shadow.radius = 3;
+    L.shadow.bias = -0.0005; L.shadow.normalBias = 0.02; L.shadow.radius = 5;
     sc.add(L, L.target);
-    this.fill = new THREE.DirectionalLight(0xbfd4ff, 0.35); this.fill.position.set(-3, 2, 2); sc.add(this.fill);
+    this.fill = new THREE.DirectionalLight(0xe8eef5, 0.35); this.fill.position.set(-3, 2, 2); sc.add(this.fill);
     this.rooms = {}; this.roomKey = null;
     this.dog = makeDog(); sc.add(this.dog.root);
-    this.objs = {}; this.ghosts = {}; this.halos = {};
+    this.objs = {}; this.ghosts = {};
     for (const n of OBJ_ALL) {
       const o = makeObject(n, false); o.visible = false; sc.add(o); this.objs[n] = o;
       const g = makeObject(n, true); g.visible = false; sc.add(g); this.ghosts[n] = g;
-      const h = makeHalo(n); sc.add(h); this.halos[n] = h;
     }
-    // effects
-    this.cube = mesh(new THREE.BoxGeometry(0.035, 0.035, 0.035), new THREE.MeshStandardMaterial({color: 0xfff3dc, emissive: new THREE.Color(AMBER), emissiveIntensity: 0.9, roughness: 0.3}));
-    this.cube.visible = false; sc.add(this.cube);
-    this.burst = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({map: ringTex, color: new THREE.Color(AMBER), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false}));
-    this.burst.rotation.x = -PI / 2; this.burst.position.y = 0.01; sc.add(this.burst);
-    this.glowUs = sprite(new THREE.Color(AMBER), 0.4); sc.add(this.glowUs);
-    this.glowSelf = sprite(new THREE.Color(CYAN), 0.4); sc.add(this.glowSelf);
-    this.rings = [0, 1, 2].map(() => { const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({map: ringTex, color: new THREE.Color(CYAN), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false})); m.rotation.x = -PI / 2; sc.add(m); return m; });
-    this.orbs = [0, 1, 2, 3, 4].map(i => { const s = sprite(new THREE.Color(CYAN), 0.09 - i * 0.012); sc.add(s); return s; });
-    this.ghostGlow = sprite(new THREE.Color(CYAN), 0.5); sc.add(this.ghostGlow);
-    this.spark = [];
-    for (let i = 0; i < 14; i++) { const s = sprite(new THREE.Color(CYAN), 0.05); sc.add(s); this.spark.push(s); }
-    this.trailGeo = new THREE.BufferGeometry(); this.trailGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3 * 400), 3));
-    this.trail = new THREE.Line(this.trailGeo, new THREE.LineBasicMaterial({color: 0xffffff, transparent: true, opacity: 0.55}));
+    // the one reward cue in the scene: a thin line of sight from the dog's eye to what it is looking at
+    this.gazeM = new THREE.MeshBasicMaterial({color: new THREE.Color(INK), transparent: true, opacity: 0.3, depthWrite: false, toneMapped: false});
+    this.gaze = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 6, 1, true), this.gazeM);
+    this.gaze.visible = false; sc.add(this.gaze);
+    this.trailGeo = new THREE.BufferGeometry(); this.trailGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3 * 2000), 3));
+    this.trail = new THREE.Line(this.trailGeo, new THREE.LineDashedMaterial({color: new THREE.Color(INK), dashSize: 0.025, gapSize: 0.018, transparent: true, opacity: 0.55}));
     this.trail.frustumCulled = false; sc.add(this.trail);
   }
   setRoom(key) {
@@ -1344,10 +1983,8 @@ class World {
     if (!this.rooms[key]) { this.rooms[key] = buildRoom(key); this.scene.add(this.rooms[key]); }
     const g = this.rooms[key]; g.visible = true; this.roomKey = key;
     const L = g.userData.light;
-    this.hemi.intensity = L.hemi; this.hemi.color.setHex(L.sky); this.hemi.groundColor.setHex(L.grd);
-    this.sun.intensity = L.sun; this.scene.background.setHex(L.bg);
+    this.hemi.intensity = L.hemi; this.sun.intensity = L.sun;
   }
-  // returns label specs for the overlay
   update(S, t) {
     const labels = [], run = this.run;
     const P = (x, y, z = 0) => new THREE.Vector3(x, z, -y);
@@ -1355,149 +1992,73 @@ class World {
     const dg = this.dog, [x, y, h] = S.dog;
     dg.root.position.set(x, 0, -y); dg.root.rotation.y = h;
     const still = !S.moving && !S.turning;
-    const bob = REDUCED ? 0 : (still ? 0.0025 * Math.sin(t * 2 * PI / 1.7) : 0.004 * Math.abs(Math.sin(S.gait)));
-    dg.body.position.y = bob;
-    const amp = S.moving ? 0.55 : (S.turning ? 0.3 : 0);
-    dg.legs.forEach((L, i) => {
+    dg.body.position.y = REDUCED ? 0 : (still ? 0.0015 * Math.sin(t * 2 * PI / 2.2) : 0.003 * Math.abs(Math.sin(S.gait)));
+    const amp = S.moving ? 0.5 : (S.turning ? 0.25 : 0);
+    dg.legs.forEach((Lg, i) => {
       const ph = S.gait * 2 + ((i === 0 || i === 3) ? 0 : PI);
-      L.hip.rotation.z = amp * Math.sin(ph) * (i < 2 ? 1 : -1);
-      L.knee.rotation.z = (i < 2 ? -0.35 : 0.35) * (1 + (amp ? 0.6 * Math.max(0, Math.sin(ph + 0.6)) : 0));
+      Lg.hip.rotation.z = amp * Math.sin(ph) * (i < 2 ? 1 : -1);
+      Lg.knee.rotation.z = (i < 2 ? -0.35 : 0.35) * (1 + (amp ? 0.5 * Math.max(0, Math.sin(ph + 0.6)) : 0));
     });
-    let look = 0, perkUs = 0, perkSelf = 0;
-    if (S.lookU != null) look = bump(clamp((S.lookU - S.dropT * 0.6) / Math.max(0.3, 1.2 * S.k)));
-    dg.head.rotation.z = -0.12 * look;
     const yaw = S.headYaw || 0; dg.head.rotation.y = yaw; dg.gaze.rotation.y = yaw;
-    for (const fx of S.fx) {
-      if (fx.type === "sugar") perkUs = Math.max(perkUs, 1 - clamp((fx.u - 0.3) / 1.0));
-      if (fx.type === "self") perkSelf = Math.max(perkSelf, (1 - clamp(fx.u / (1.2 * fx.k + 0.2))) * Math.min(1, fx.s));
-    }
-    dg.tail.rotation.z = 0.5 - 0.45 * Math.max(perkUs, perkSelf) + (still && !REDUCED ? 0.05 * Math.sin(t * 3) : 0);
-    dg.tipM.emissive.set(perkSelf > perkUs ? CYAN : AMBER); dg.tipM.emissiveIntensity = 2.2 * Math.max(perkUs, perkSelf);
-    dg.lensM.emissive.set(CYAN); dg.lensM.emissiveIntensity = 1.5 * perkSelf;
-    const inTraining = S.st !== "intro" && !S.st.startsWith("test") && S.st !== "final";
-    dg.coneM.opacity = 0.05 + (S.objs.length ? 0.05 : 0) + 0.05 * look;
-    dg.edges.material.opacity = 0.14 + 0.12 * look;
-    const headW = () => { const v = new THREE.Vector3(); dg.head.getWorldPosition(v); return v; };
+    dg.head.rotation.z = 0; dg.tail.rotation.z = 0.5;
+    dg.coneM.opacity = 0; dg.edges.material.opacity = 0.22;
     dg.root.updateMatrixWorld(true);
-    const hp = headW();
-
-    // ---- objects
-    for (const n of OBJ_ALL) { this.objs[n].visible = false; this.ghosts[n].visible = false; const hh = this.halos[n].userData; hh.disc.material.opacity = 0; hh.ring.material.opacity = 0; }
-    const valOf = n => { const j = NAMES.indexOf(n); return j < 0 ? 0 : S.values[j]; };
-    const halo = (n, px, py, a) => {
-      const v = valOf(n), k = clamp(v / V_REF), H = this.halos[n].userData;
-      this.halos[n].position.set(px, 0, -py);
-      const s = 0.3 + 0.35 * Math.sqrt(k);
-      H.disc.scale.set(s, s, 1); H.disc.material.opacity = 0.9 * Math.sqrt(k) * a;
-      H.ring.scale.set(s * 0.85, s * 0.85, 1); H.ring.material.opacity = 0.9 * Math.sqrt(k) * a * (0.75 + 0.25 * Math.sin(t * 3));
+    const hp = new THREE.Vector3(); dg.head.getWorldPosition(hp);
+    // ---- objects (no halos: value is a number in the label and a line in the graph)
+    for (const n of OBJ_ALL) { this.objs[n].visible = false; this.ghosts[n].visible = false; }
+    const valOf = n => { const j = NAMES.indexOf(n); return j < 0 ? null : S.values[j]; };
+    const objLabel = (key, n, px, py, z, a) => {
+      const v = valOf(n);
+      labels.push({key, p: P(px, py, z), html: n + (v == null ? "" : `<span class="v">${v.toFixed(2)}</span>`), cls: "obj", a});
     };
+    let gazeAt = null;
     for (const o of S.objs) {
       const m = this.objs[o.name]; m.visible = true;
       let yy = 0, sc = 1, a = o.a;
-      if (o.dropU != null) { const u = clamp(o.dropU); yy = 0; sc = 0.35 + 0.65 * eOut(u); a = Math.min(a, clamp(u * 2)); }
-      if (o.leaveU != null) { const u = eIO(o.leaveU); yy = 0.18 * u; sc = 1 - 0.35 * u; a = 1 - clamp(u * 1.4); }
-      if (S.st.startsWith("test") && o.a < 1) { yy = 0; sc = 0.35 + 0.65 * o.a; }
-      m.position.set(o.x, yy, -o.y); m.scale.set(sc, sc, sc);
-      if (o.name === "card") m.rotation.y = Math.atan2(o.x - S.dog[0], o.y - S.dog[1]) * 0 + Math.atan2(-(S.dog[0] - o.x), (S.dog[1] - o.y)) + PI;
+      if (o.dropU != null) { const u = clamp(o.dropU); sc = 0.35 + 0.65 * eOut(u); a = Math.min(a, clamp(u * 2)); }
+      if (o.leaveU != null) { const u = eIO(o.leaveU); yy = 0.12 * u; sc = 1 - 0.35 * u; a = 1 - clamp(u * 1.4); }
+      if (S.st.startsWith("test") && o.a < 1) sc = 0.35 + 0.65 * o.a;
+      m.position.set(o.x, yy + (o.z || 0), -o.y); m.scale.set(sc, sc, sc);
+      if (o.name === "card") m.rotation.y = Math.atan2(-(S.dog[0] - o.x), (S.dog[1] - o.y)) + PI;
       m.visible = a > 0.02;
-      if (o.leaveU == null) halo(o.name, o.x, o.y, clamp(a));
-      labels.push({key: "o" + o.name, p: P(o.x, o.y, 0), text: o.name, cls: "obj", dy: 30, a: clamp(a) * (o.leaveU != null ? 1 - o.leaveU : 1)});
+      if (o.leaveU == null && !o.inside) objLabel("o" + o.name, o.name, o.x, o.y, 0.2, clamp(a));
+      if (S.gaze === o.name) gazeAt = P(o.x, o.y, 0.07);
     }
     if (S.ghost && S.ghost.a > 0.01) {
       const g = this.ghosts[S.ghost.name]; g.visible = true; g.position.set(S.ghost.x, 0, -S.ghost.y);
-      g.children.forEach(c => c.material.opacity = 0.22 * S.ghost.a);
-      halo(S.ghost.name, S.ghost.x, S.ghost.y, S.ghost.a);
-      if (!S.ff) labels.push({key: "g", p: P(S.ghost.x, S.ghost.y, 0), text: "(memory: " + S.ghost.name + ")", cls: "note", dy: 30, a: S.ghost.a * 0.9});
+      g.children.forEach(c => c.material.opacity = 0.18 * S.ghost.a);
+      labels.push({key: "g", p: P(S.ghost.x, S.ghost.y, 0.2), text: "(seen just before)", cls: "obj mute", a: S.ghost.a});
     }
-    // ---- effects
-    this.cube.visible = false; this.burst.material.opacity = 0; this.glowUs.visible = false; this.glowSelf.visible = false;
-    this.rings.forEach(r => r.material.opacity = 0); this.orbs.forEach(o => o.visible = false); this.ghostGlow.visible = false;
-    this.spark.forEach(s => s.visible = false);
+    // ---- line of sight; brightens when dopamine fires (ochre = from us, verdigris = from itself)
+    let k = 0, col = INK;
     for (const fx of S.fx) {
-      if (fx.type === "sugar") {
-        const fall = 0.32;
-        if (fx.u < fall) { this.cube.visible = true; const k = fx.u / fall; this.cube.position.set(x, 0.9 - 0.77 * k * k, -y); this.cube.rotation.set(k * 3, k * 2, 0); }
-        else {
-          const u = fx.u - fall;
-          if (u < 0.25) { this.cube.visible = true; this.cube.position.set(x, 0.13, -y); this.cube.scale.setScalar(1 - u / 0.25); } else this.cube.scale.setScalar(1);
-          const e = clamp(u / 0.9);
-          this.burst.position.set(x, 0.01, -y); const bs = 0.2 + 0.9 * eOut(e); this.burst.scale.set(bs, bs, 1); this.burst.material.opacity = 0.75 * (1 - e);
-          this.glowUs.visible = true; this.glowUs.position.set(x, 0.12, -y); const gs = 0.25 + 0.35 * bump(clamp(u / 0.8)); this.glowUs.scale.set(gs, gs, 1); this.glowUs.material.opacity = 0.55 * (1 - clamp(u / 1.1));
-          if (u < 1.5) labels.push({key: "us", p: P(x, y, 0.2), text: "+ reward from us", cls: "tag us", dy: 26 + 40 * eOut(u / 1.5), a: 1 - clamp((u - 1.1) / 0.4)});
-        }
-      }
-      if (fx.type === "self" || fx.type === "pe") {
-        const isSelf = fx.type === "self";
-        const col = isSelf ? CYAN : "#c9d0da";
-        const k = fx.k, s = fx.s;
-        const dur = 0.9 * k + 0.3;
-        const e = clamp(fx.u / dur);
-        // head glow + rings from the head
-        const gl = isSelf ? this.glowSelf : this.glowUs;
-        if (!isSelf) gl.material.color.set(col);
-        gl.visible = true; gl.position.copy(hp); const gs = 0.12 + 0.35 * s * bump(clamp(fx.u / (0.7 * k + 0.2))); gl.scale.set(gs, gs, 1); gl.material.opacity = 0.95 * (1 - e);
-        this.rings.forEach((r, i) => {
-          const u = clamp((fx.u - i * 0.12 * k) / dur); if (u <= 0 || u >= 1) return;
-          r.material.color.set(col); r.position.set(hp.x, 0.012, hp.z); const rs = 0.08 + 0.75 * s * eOut(u); r.scale.set(rs, rs, 1); r.material.opacity = 0.85 * (1 - u) * Math.min(1, 0.4 + s);
-        });
-        if (fx.to) {  // travels back to the memory of what came before
-          const a = clamp((fx.u - 0.1 * k) / (0.55 * k + 0.15));
-          const src = fx.from ? P(fx.from.x, fx.from.y, 0.12) : hp;
-          const to = P(fx.to.x, fx.to.y, 0.1), mid = src.clone().lerp(to, 0.5); mid.y += 0.3;
-          this.orbs.forEach((o, i) => {
-            const u = clamp(a - i * 0.045); if (a <= 0 || u >= 1 || a >= 1.2) return;
-            const p = new THREE.Vector3(); const q = 1 - u;
-            p.set(q * q * src.x + 2 * q * u * mid.x + u * u * to.x, q * q * src.y + 2 * q * u * mid.y + u * u * to.y, q * q * src.z + 2 * q * u * mid.z + u * u * to.z);
-            o.material.color.set(col); o.visible = true; o.position.copy(p); o.material.opacity = (1 - i * 0.17) * Math.min(1, 0.4 + s);
-          });
-          if (a >= 1) { const u2 = clamp((fx.u - (0.65 * k + 0.25)) / 0.9); this.ghostGlow.material.color.set(col); this.ghostGlow.visible = u2 < 1; this.ghostGlow.position.copy(to); const gg = 0.25 + 0.4 * s * eOut(u2); this.ghostGlow.scale.set(gg, gg, 1); this.ghostGlow.material.opacity = 0.9 * (1 - u2); }
-        }
-        if (isSelf && fx.counted && fx.u < (fx.ff ? 0.6 : 1.6) + 0.1) labels.push({key: "self", p: hp.clone().setY(0.2), text: "+ self-reward", cls: "tag self", dy: 26 + 34 * eOut(fx.u / 1.6), a: 1 - clamp((fx.u - (fx.ff ? 0.45 : 1.2)) / 0.3), raw: true});
-        if (!isSelf && !fx.ff && fx.u < 1.6) labels.push({key: "pe", p: hp.clone().setY(0.2), text: "prediction error", cls: "tag pe", dy: 26 + 34 * eOut(fx.u / 1.6), a: 1 - clamp((fx.u - 1.2) / 0.3), raw: true});
-      }
-      if (fx.type === "nosig" && fx.u < (fx.ff ? 0.5 : 1.6)) labels.push({key: "nosig", p: hp.clone().setY(0.2), text: "no self-reward signal", cls: "tag none", dy: 30, a: 1 - clamp((fx.u - (fx.ff ? 0.35 : 1.2)) / 0.3), raw: true});
-      if (fx.type === "learned") {
-        const n = fx.name, isApple = n === "apple";
-        let txt, cls;
-        if (run.kind === "net") { txt = "learned: " + n; cls = "tag learn neutral"; }
-        else if (isApple) { txt = "learned: apple — we rewarded it"; cls = "tag learn us"; }
-        else if (n === "bowl" || n === "card") { txt = "learned: " + n + " — taught itself"; cls = "tag learn"; }
-        else { txt = "valued: " + n; cls = "tag learn neutral"; }
-        labels.push({key: "learn" + n, p: P(0, 0.25, 0.32), text: txt, cls, dy: 10 + 16 * eOut(fx.u / 0.5), a: clamp(fx.u / 0.2) * (1 - clamp((fx.u - 1.6) / 0.4))});
-      }
+      const dur = fx.ff ? 0.35 : 0.9;
+      if (fx.type === "sugar") { const q = 1 - clamp(fx.u / dur); if (q > k) { k = q; col = US; } }
+      if (fx.type === "self") { const q = (1 - clamp(fx.u / dur)) * clamp(fx.s, 0.25, 1); if (q > k) { k = q; col = SELF; } }
+      if (fx.type === "pe") { const q = (1 - clamp(fx.u / dur)) * clamp(fx.s, 0.25, 1) * 0.6; if (q > k) { k = q; col = INK; } }
     }
-    // stage-end "not learned" contrast
-    if (S.f && S.f.k === "end" && STAGE_TARGET[S.f.st] && S.f.tr[0] === S.f.tr[1]) {
-      const n = STAGE_TARGET[S.f.st], j = NAMES.indexOf(n);
-      if (S.f.v[j] < run.thr) { const u = t - TL.fT[S.fi]; labels.push({key: "miss", p: P(0, 0.25, 0.32), text: n + ": not learned", cls: "tag miss", dy: 10, a: clamp(u / 0.2)}); }
-    }
-    // ---- test: trail, arrival, verdict
+    if (!gazeAt && S.objs.length === 1 && S.lookU != null) gazeAt = P(S.objs[0].x, S.objs[0].y, 0.07);
+    if (gazeAt) {
+      const a = hp.clone().add(new THREE.Vector3(0, -0.005, 0)), d = gazeAt.clone().sub(a), len = d.length();
+      this.gaze.visible = true; this.gaze.position.copy(a).addScaledVector(d, 0.5);
+      this.gaze.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize());
+      const r = 0.0022 * (1 + 1.6 * k); this.gaze.scale.set(r, len, r);
+      this.gazeM.color.set(INK).lerp(new THREE.Color(col), Math.min(1, k * 1.6)); this.gazeM.opacity = 0.28 + 0.62 * k;
+    } else this.gaze.visible = false;
+    // ---- test: trail
     const pos = this.trailGeo.attributes.position;
     if (S.trail) {
-      const n = Math.min(400, S.trail.length);
-      for (let i = 0; i < n; i++) { const q = S.trail[S.trail.length - n + i]; pos.setXYZ(i, q[0], 0.006, -q[1]); }
-      this.trailGeo.setDrawRange(0, n); pos.needsUpdate = true; this.trail.visible = n > 1;
+      const n = Math.min(2000, S.trail.length);
+      for (let i = 0; i < n; i++) { const q = S.trail[S.trail.length - n + i]; pos.setXYZ(i, q[0], 0.004, -q[1]); }
+      this.trailGeo.setDrawRange(0, n); pos.needsUpdate = true; this.trail.computeLineDistances(); this.trail.visible = n > 1;
     } else this.trail.visible = false;
-    if (S.done && S.test) {
-      const res = S.st === "test_box" ? run.box : (S.st === "final" ? (TL.segs[TL.segs.length - 2].st === "test_box" ? run.box : run.card) : run.card);
-      const u = S.since;
-      if (res.reached) {
-        const tgt = S.objs[0];
-        this.spark.forEach((s, i) => { const a = i / this.spark.length * 2 * PI, e = clamp(u / 1.4); if (e >= 1 && S.st !== "final") return;
-          const ee = S.st === "final" ? 0.6 + 0.05 * Math.sin(t * 2 + i) : eOut(e);
-          s.visible = true; s.position.set(tgt.x + Math.cos(a) * 0.25 * ee, 0.06 + 0.25 * ee * (0.5 + 0.5 * Math.sin(i * 1.7)), -tgt.y - Math.sin(a) * 0.25 * ee);
-          s.material.opacity = S.st === "final" ? 0.5 : 1 - e; });
-      } else if (u > 0) {
-        labels.push({key: "q", p: P(x, y, 0.18), text: "?", cls: "q", dy: 10 + (REDUCED ? 0 : 4 * Math.sin(t * 4)), a: clamp(u / 0.4)});
-      }
-    }
     return labels;
   }
 }
 
 // ============================================================ layout, views, overlay
 const stageEl = document.getElementById("stage"), worldEl = document.getElementById("world"), viewsEl = document.getElementById("views");
-const WW = 1250, WH = 806;
+const WW = 1250, WH = 850;
 let SCALE = 1;
 function fitStage() {
   const s = Math.min(innerWidth / 1920, innerHeight / 1080); SCALE = s;
@@ -1538,12 +2099,12 @@ function setCompare(c) {
   COMPARE = c; document.getElementById("cmp").value = c;
   viewsEl.innerHTML = ""; VIEWS = [];
   const sub = D.real ? "FlyWire mushroom-body wiring" : "synthetic wiring";
-  if (c === "none") VIEWS.push(makeView(FLY, {x: 0, y: 0, w: WW, h: WH}, "Fly brain · self-reward ON", ""));
+  if (c === "none") VIEWS.push(makeView(FLY, {x: 0, y: 0, w: WW, h: WH}, "fly brain", "self-reward on"));
   else {
     const w2 = (WW - 2) / 2;
-    VIEWS.push(makeView(FLY, {x: 0, y: 0, w: w2, h: WH}, "Fly brain", "self-reward ON"));
+    VIEWS.push(makeView(FLY, {x: 0, y: 0, w: w2, h: WH}, "fly brain", "self-reward on"));
     const b = BY[c];
-    VIEWS.push(makeView(b, {x: w2 + 2, y: 0, w: w2, h: WH}, c === "cut" ? "Same brain" : "Standard neural network",
+    VIEWS.push(makeView(b, {x: w2 + 2, y: 0, w: w2, h: WH}, c === "cut" ? "same brain" : "standard neural network",
       c === "cut" ? "self-reward loop cut" : "same size, same experience"));
     const sep = document.createElement("div"); sep.className = "vsep"; sep.style.left = w2 + "px"; viewsEl.appendChild(sep);
   }
@@ -1558,14 +2119,14 @@ function setCompare(c) {
 function framing(S, aspect) {
   let tx = 0, ty = 0.32, dist = 1.55, az = 0.42, el = 0.6;
   const st = S.st, seg = S.seg;
-  if (st === "intro") { const u = clamp((S.t - seg.t0) / PACE.intro); dist = lerp(4.8, 3.3, eIO(u)); az = lerp(0.75, 0.4, eIO(u)); el = lerp(0.62, 0.48, eIO(u)); ty = 0.75; }
+  if (st === "intro") { dist = 3.3; az = 0.42; el = 0.52; ty = 0.7; }
   else if (st.startsWith("test") || st === "final") {
     const [x, y] = S.dog; tx = lerp(0, x, 0.5); ty = lerp(0.85, y, 0.35); dist = 2.6; az = 0.28; el = 0.55;
     if (S.t < seg.tc) { dist = 3.6; el = 0.58; }
-    if (st === "final") { dist = 2.6; az = 0.3 + 0.08 * Math.sin((S.t - seg.t0) * 0.35); }
+    if (st === "final") { dist = 2.6; }
   } else {
     const wide = S.t < seg.tc + 0.2;
-    dist = wide ? 3.8 : (S.ff ? 2.6 : 2.25); el = wide ? 0.6 : 0.42; az = wide ? 0.5 : 0.36; ty = wide ? 0.8 : 0.55;
+    dist = wide ? 3.1 : 2.4; el = wide ? 0.52 : 0.45; az = 0.38; ty = wide ? 0.7 : 0.55;
   }
   if (aspect < 1.25) dist *= 1.25 / aspect * 0.92;
   return {tx, ty, dist, az, el};
@@ -1573,7 +2134,7 @@ function framing(S, aspect) {
 function placeCamera(v, S, dt, snap) {
   const f = framing(S, v.rect.w / v.rect.h);
   if (!v.camState || snap) v.camState = Object.assign({}, f);
-  else { const k = 1 - Math.exp(-dt * 2.2); for (const key in f) v.camState[key] = lerp(v.camState[key], f[key], k); }
+  else { const k = 1 - Math.exp(-dt * 1.1); for (const key in f) v.camState[key] = lerp(v.camState[key], f[key], k); }
   const c = v.camState, cam = v.camera;
   const tgt = new THREE.Vector3(c.tx, 0.04, -c.ty);
   cam.position.set(tgt.x + Math.sin(c.az) * Math.cos(c.el) * c.dist, tgt.y + Math.sin(c.el) * c.dist, tgt.z + Math.cos(c.az) * Math.cos(c.el) * c.dist);
@@ -1601,7 +2162,8 @@ function drawLabels(v, specs) {
     let el = v.labels[s.key];
     if (!el) { el = document.createElement("div"); v.el.appendChild(el); v.labels[s.key] = el; }
     if (el.className !== "lab " + s.cls) el.className = "lab " + s.cls;
-    if (el.textContent !== s.text) el.textContent = s.text;
+    if (s.html != null) { if (el._h !== s.html) { el.innerHTML = s.html; el._h = s.html; } }
+    else if (el.textContent !== s.text) { el.textContent = s.text; el._h = null; }
     _v.copy(s.p).project(v.camera);
     const px = (_v.x * 0.5 + 0.5) * v.rect.w, py = (-_v.y * 0.5 + 0.5) * v.rect.h - (s.dy || 0);
     el.style.transform = `translate(${px.toFixed(1)}px, ${py.toFixed(1)}px) translate(-50%, -100%)`;
@@ -1630,20 +2192,22 @@ function drawCam(v, img) {
 // ============================================================ graphs (2D canvas)
 const g1 = document.getElementById("g1"), g2 = document.getElementById("g2");
 function fitCanvas(cv) {
-  const w = cv.clientWidth || 574, h = cv.clientHeight || 100, px = Math.min(2, devicePixelRatio || 1) * SCALE * 1.0;
+  const w = cv.clientWidth || 550, h = cv.clientHeight || 100, px = Math.min(2, devicePixelRatio || 1) * SCALE * 1.0;
   const W = Math.round(w * px), H = Math.round(h * px);
   if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
   const g = cv.getContext("2d"); g.setTransform(px, 0, 0, px, 0, 0); g.clearRect(0, 0, w, h); return {g, w, h};
 }
-const FONT = (s, w = 500) => `${w} ${s}px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif`;
+const FONT = (s, w = 400) => `${w} ${s}px system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif`;
+const lineCol = n => { const c = D.colours[n], k = n === "cup" ? 0.62 : n === "box" ? 0.7 : 0.82; return `rgb(${Math.round(c[0] * k)},${Math.round(c[1] * k)},${Math.round(c[2] * k)})`; };
 const PHASE_SHORT = D.source === "together" ? {teach: "training", A: "apple + bowl", B: "bowl + card", ctrl: "box", test_card: "test", test_box: "test 2"}
   : {teach: "reward once", A: "bowl → apple", B: "card → bowl", ctrl: "box", test_card: "test", test_box: "test 2"};
 function bands(g, X, top, bot, labels) {
   TL.segs.forEach((s, i) => {
     if (!PHASE_SHORT[s.st]) return;
     const x0 = X(s.t0), x1 = X(s.t1);
-    g.fillStyle = i % 2 ? "rgba(255,255,255,0.028)" : "rgba(255,255,255,0.055)"; g.fillRect(x0, top, x1 - x0, bot - top);
-    if (labels) { g.fillStyle = "#6c7584"; g.font = FONT(13.5); g.textAlign = "center"; g.textBaseline = "top"; g.fillText(PHASE_SHORT[s.st], (x0 + x1) / 2, 2); }
+    if (i % 2) { g.fillStyle = "rgba(30,28,24,0.045)"; g.fillRect(x0, top, x1 - x0, bot - top); }
+    g.strokeStyle = RULE; g.lineWidth = 1; g.beginPath(); g.moveTo(Math.round(x0) + 0.5, top); g.lineTo(Math.round(x0) + 0.5, bot); g.stroke();
+    if (labels) { g.fillStyle = INK3; g.font = FONT(12); g.textAlign = "left"; g.textBaseline = "top"; g.fillText(PHASE_SHORT[s.st], x0 + 3, 2); }
   });
 }
 let lastG = -1;
@@ -1653,7 +2217,7 @@ function drawGraphs(force) {
   const base = COMPARE === "none" ? null : BY[COMPARE];
   // ---- values
   {
-    const {g, w, h} = fitCanvas(g1), L = 6, R = 100, top = 22, bot = h - 6;
+    const {g, w, h} = fitCanvas(g1), L = 30, R = 96, top = 20, bot = h - 4;
     const X = t => L + (w - L - R) * t / TL.T;
     const runs = [FLY].concat(base ? [base] : []);
     let vmax = 0, vmin = 0;
@@ -1661,21 +2225,22 @@ function drawGraphs(force) {
     vmax = Math.min(vmax, Math.max(1.1, FLY.applePost * 1.6)) * 1.08; vmin = Math.max(vmin, -0.5) * 1.1;
     const Y = v => bot - (bot - top) * (clamp(v, vmin, vmax) - vmin) / (vmax - vmin);
     bands(g, X, top, bot, true);
-    g.strokeStyle = "#2a313c"; g.lineWidth = 1; g.beginPath(); g.moveTo(L, Y(0) + 0.5); g.lineTo(w - R, Y(0) + 0.5); g.stroke();
+    g.strokeStyle = INK; g.lineWidth = 1; g.beginPath(); g.moveTo(L + 0.5, top); g.lineTo(L + 0.5, bot); g.moveTo(L, Math.round(Y(0)) + 0.5); g.lineTo(w - R, Math.round(Y(0)) + 0.5); g.stroke();
+    g.fillStyle = INK2; g.font = FONT(11.5); g.textAlign = "right"; g.textBaseline = "middle";
+    for (const v of [0, 0.5, 1, 1.5].filter(v => v <= vmax)) { g.fillText(v.toFixed(1), L - 4, Y(v)); g.beginPath(); g.moveTo(L - 3, Math.round(Y(v)) + 0.5); g.lineTo(L, Math.round(Y(v)) + 0.5); g.stroke(); }
     // threshold
-    g.setLineDash([3, 4]); g.strokeStyle = "#596272"; g.beginPath(); g.moveTo(L, Y(FLY.thr)); g.lineTo(w - R, Y(FLY.thr)); g.stroke(); g.setLineDash([]);
-    g.fillStyle = "#6c7584"; g.font = FONT(12.5); g.textAlign = "left"; g.textBaseline = "bottom"; g.fillText("learned", L + 3, Y(FLY.thr) - 2);
+    g.setLineDash([2, 3]); g.strokeStyle = INK3; g.beginPath(); g.moveTo(L, Y(FLY.thr)); g.lineTo(w - R, Y(FLY.thr)); g.stroke(); g.setLineDash([]);
+    g.fillStyle = INK3; g.font = FONT(11.5); g.textAlign = "left"; g.textBaseline = "bottom"; g.fillText("learned", L + 4, Y(FLY.thr) - 2);
     const N = 360, tEnd = T;
     const ends = [];
     runs.forEach((r, ri) => {
       NAMES.forEach((n, j) => {
-        g.strokeStyle = rgbCss(n); g.lineWidth = ri ? 1.6 : 2.6; g.globalAlpha = ri ? 0.7 : 1; g.setLineDash(ri ? [5, 4] : []);
-        if (n === "card") { g.strokeStyle = "rgb(84,96,255)"; }
+        g.strokeStyle = lineCol(n); g.lineWidth = ri ? 1.2 : 1.8; g.globalAlpha = ri ? 0.75 : 1; g.setLineDash(ri ? [4, 3] : []);
         g.beginPath();
         for (let i = 0; i <= N; i++) { const t = tEnd * i / N, v = valueAt(r, t)[j]; i ? g.lineTo(X(t), Y(v)) : g.moveTo(X(t), Y(v)); }
         g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
         const lt = r._learnT[n];
-        if (lt != null && lt <= tEnd) { const v = valueAt(r, lt)[j]; g.fillStyle = n === "card" ? "rgb(84,96,255)" : rgbCss(n); g.beginPath(); g.arc(X(lt), Y(v), ri ? 3 : 4.5, 0, 7); g.fill(); g.strokeStyle = "#06070a"; g.lineWidth = 1.5; g.stroke(); }
+        if (lt != null && lt <= tEnd) { const v = valueAt(r, lt)[j]; g.fillStyle = PAPER; g.strokeStyle = lineCol(n); g.lineWidth = 1.3; g.beginPath(); g.arc(X(lt), Y(v), ri ? 2.5 : 3.5, 0, 7); g.fill(); g.stroke(); }
         ends.push({ri, n, y: Y(valueAt(r, tEnd)[j]), v: valueAt(r, tEnd)[j]});
       });
     });
@@ -1684,20 +2249,20 @@ function drawGraphs(force) {
     for (let i = 1; i < lab.length; i++) if (lab[i].y - lab[i - 1].y < 17) lab[i].y = lab[i - 1].y + 17;
     const over = lab.length ? lab[lab.length - 1].y - (bot - 4) : 0; if (over > 0) lab.forEach(e => e.y -= over);
     const xe = X(tEnd);
-    g.font = FONT(14.5, 600); g.textBaseline = "middle"; g.textAlign = "left";
-    lab.forEach(e => { g.fillStyle = e.n === "card" ? "rgb(110,122,255)" : rgbCss(e.n); g.fillText(`${e.n} ${e.v.toFixed(2)}`, xe + 7, e.y); });
-    if (base) { g.font = FONT(12.5); g.fillStyle = "#6c7584"; g.textAlign = "right"; g.textBaseline = "top"; g.fillText("dashed: " + (COMPARE === "cut" ? "loop cut" : "neural net"), w - 4, top + 2); }
-    g.strokeStyle = "rgba(255,255,255,0.75)"; g.lineWidth = 1; g.beginPath(); g.moveTo(xe + 0.5, top); g.lineTo(xe + 0.5, bot); g.stroke();
+    g.font = FONT(12.5); g.textBaseline = "middle"; g.textAlign = "left";
+    lab.forEach(e => { g.fillStyle = lineCol(e.n); g.fillText(`${e.n} ${e.v.toFixed(2)}`, xe + 6, e.y); });
+    if (base) { g.font = FONT(11.5); g.fillStyle = INK3; g.textAlign = "right"; g.textBaseline = "top"; g.fillText("dashed: " + (COMPARE === "cut" ? "loop cut" : "neural net"), w - 2, top + 2); }
+    g.strokeStyle = INK; g.globalAlpha = 0.5; g.lineWidth = 1; g.beginPath(); g.moveTo(Math.round(xe) + 0.5, top); g.lineTo(Math.round(xe) + 0.5, bot); g.stroke(); g.globalAlpha = 1;
   }
   // ---- dopamine
   {
-    const {g, w, h} = fitCanvas(g2), L = 6, R = 100, top = 20, bot = h - 6, mid = base && base.kind === "net" ? (top + bot) / 2 + 18 : bot;
+    const {g, w, h} = fitCanvas(g2), L = 30, R = 96, top = 18, bot = h - 4, mid = base && base.kind === "net" ? (top + bot) / 2 + 14 : bot;
     const X = t => L + (w - L - R) * t / TL.T;
     bands(g, X, top, bot, true);
     const dm = Math.max(...FLY._ev.map(e => e.di + e.ds)) * 1.05;
     const H = mid - top - 2;
-    g.strokeStyle = "#2a313c"; g.beginPath(); g.moveTo(L, mid + 0.5); g.lineTo(w - R, mid + 0.5); g.stroke();
-    const bw = 3;
+    g.strokeStyle = INK; g.lineWidth = 1; g.beginPath(); g.moveTo(L, Math.round(mid) + 0.5); g.lineTo(w - R, Math.round(mid) + 0.5); g.moveTo(L + 0.5, top); g.lineTo(L + 0.5, mid); g.stroke();
+    const bw = 1.5;
     const lastSugar = FLY._ev.filter(e => e.su).pop();
     for (const e of FLY._ev) {
       if (e.t > T) break;
@@ -1708,24 +2273,24 @@ function drawGraphs(force) {
     if (base && base.kind === "net") {
       const pm = base._peMax, H2 = bot - mid - 2;
       for (const e of base._ev) { if (e.t > T) break; if (e.pe == null) continue; const x = X(e.t), hh = H2 * Math.abs(e.pe) / pm;
-        g.fillStyle = "#9aa3b0"; g.fillRect(x - 1, e.pe >= 0 ? mid + 1 : mid + 1, 2, hh); }
-      g.fillStyle = "#8f98a8"; g.font = FONT(12.5); g.textAlign = "left"; g.textBaseline = "bottom"; g.fillText("net: |prediction error| (own scale)", L + 2, bot);
+        g.fillStyle = INK3; g.fillRect(x - 0.75, mid + 1, 1.5, hh); }
+      g.fillStyle = INK3; g.font = FONT(11.5); g.textAlign = "left"; g.textBaseline = "bottom"; g.fillText("net: |prediction error| (own scale)", L + 4, bot);
     }
     if (lastSugar && T >= lastSugar.t) {
-      const x = X(lastSugar.t) + 3; g.setLineDash([3, 3]); g.strokeStyle = AMBER; g.globalAlpha = 0.7; g.beginPath(); g.moveTo(x, top); g.lineTo(x, mid); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
-      g.fillStyle = AMBER; g.font = FONT(12.5, 600); g.textAlign = "left"; g.textBaseline = "top"; g.fillText("last reward from us", x + 4, top + 2);
+      const x = Math.round(X(lastSugar.t)) + 2.5; g.setLineDash([2, 3]); g.strokeStyle = US; g.beginPath(); g.moveTo(x, top); g.lineTo(x, mid); g.stroke(); g.setLineDash([]);
+      g.fillStyle = US; g.font = FONT(11.5); g.textAlign = "left"; g.textBaseline = "top"; g.fillText("last reward from us", x + 4, top + 2);
     }
     const xe = X(T);
-    g.strokeStyle = "rgba(255,255,255,0.75)"; g.beginPath(); g.moveTo(xe + 0.5, top); g.lineTo(xe + 0.5, bot); g.stroke();
-    g.font = FONT(14, 600); g.textAlign = "left"; g.textBaseline = "middle";
-    g.fillStyle = AMBER; g.fillText("from us", w - R + 10, top + 14);
-    g.fillStyle = CYAN; g.fillText("from itself", w - R + 10, top + 34);
-    if (base && base.kind === "fly") { g.fillStyle = "#6c7584"; g.font = FONT(12.5); g.fillText("loop cut:", w - R + 10, top + 62); g.fillText("no cyan, ever", w - R + 10, top + 78); }
+    g.strokeStyle = INK; g.globalAlpha = 0.5; g.beginPath(); g.moveTo(Math.round(xe) + 0.5, top); g.lineTo(Math.round(xe) + 0.5, bot); g.stroke(); g.globalAlpha = 1;
+    g.font = FONT(12.5); g.textAlign = "left"; g.textBaseline = "middle";
+    g.fillStyle = US; g.fillText("from us", w - R + 8, top + 12);
+    g.fillStyle = SELF; g.fillText("from itself", w - R + 8, top + 30);
+    if (base && base.kind === "fly") { g.fillStyle = INK3; g.font = FONT(11.5); g.fillText("loop cut:", w - R + 8, top + 56); g.fillText("none, ever", w - R + 8, top + 72); }
   }
 }
 function scrubFrom(cv, ev) {
-  const r = cv.getBoundingClientRect(), x = (ev.clientX - r.left) / r.width * 574;
-  const L = 6, R = 100; seek(clamp((x - L) / (574 - L - R)) * TL.T);
+  const r = cv.getBoundingClientRect(), x = (ev.clientX - r.left) / r.width * 550;
+  const L = 30, R = 96; seek(clamp((x - L) / (550 - L - R)) * TL.T);
 }
 for (const cv of [g1, g2]) {
   cv.addEventListener("pointerdown", e => { cv.setPointerCapture(e.pointerId); setPlaying(false); scrubFrom(cv, e); });
@@ -1749,11 +2314,11 @@ function buildLearnList() {
 function status(r, n, t) {
   const j = NAMES.indexOf(n), v = valueAt(r, t)[j], seen = r._seen[n] != null && r._seen[n] <= t;
   if (v >= r.thr) {
-    if (r.kind === "net") return [n === "apple" ? "learned — we rewarded it" : (n === "bowl" || n === "card") ? "learned — no reward given" : "valued — never paired with anything", "y"];
-    if (n === "apple") { const fade = v < 0.6 * maxValueUpTo(r, n, t); return ["learned — we rewarded it" + (fade ? " · fades without sugar" : ""), "y a"]; }
-    if (n === "bowl") return ["learned — taught itself", "y c"];
-    if (n === "card") return ["learned — taught itself, the apple was never there", "y c"];
-    return ["valued — never paired with anything", "y"];
+    if (r.kind === "net") return [n === "apple" ? "learned, we rewarded it" : (n === "bowl" || n === "card") ? "learned, no reward given" : "valued, never paired with anything", "y"];
+    if (n === "apple") { const fade = v < 0.6 * maxValueUpTo(r, n, t); return ["learned, we rewarded it" + (fade ? ", fades without sugar" : ""), "y a"]; }
+    if (n === "bowl") return ["learned by itself", "y c"];
+    if (n === "card") return ["learned by itself, no apple was there", "y c"];
+    return ["valued, never paired with anything", "y"];
   }
   if (!seen) return [n === "cup" ? "never seen before the test" : "not shown yet", ""];
   return [v < 0 ? "not learned (avoids it)" : "not learned", ""];
@@ -1793,7 +2358,7 @@ function setFootnote() {
 // ============================================================ captions, cards, progress
 const segsEl = document.getElementById("segs");
 SEG_LABELS.forEach((l, i) => {
-  const d = document.createElement("div"); d.className = "seg"; d.innerHTML = `<i><b></b></i><span>${i + 1} · ${l}</span>`;
+  const d = document.createElement("div"); d.className = "seg"; d.innerHTML = `<i><b></b></i><span>${i + 1}  ${l.toLowerCase()}</span>`;
   d.onclick = () => jumpStep(i + 1); segsEl.appendChild(d);
 });
 function jumpStep(n) { const s = TL.segs.find(q => q.st === SEG_STAGE[n - 1]); if (s) seek(s.t0 + 0.01); }
@@ -1804,12 +2369,12 @@ function updateCaption(S) {
   if (info.learnedCap) { const lt = FLY._learnT[info.learnedCap[0]]; if (lt != null && T >= lt && segAt(lt) === S.seg) cap = info.learnedCap[1]; }
   if (st === "final") {
     const base = COMPARE === "none" ? null : BY[COMPARE];
-    sub = "<b>Fly brain:</b> " + FLY.verdict + (base ? " · <b>" + (COMPARE === "cut" ? "Loop cut" : "Neural net") + ":</b> " + base.verdict : "");
+    sub = "Fly brain: " + FLY.verdict + (base ? ". " + (COMPARE === "cut" ? "Loop cut" : "Neural net") + ": " + base.verdict : "");
   } else {
     const room = ROOMS[roomFor(st)].label;
-    if (st === "B" && ENV === "auto" && roomFor("B") !== roomFor("A")) sub = "New room — the apple is not here";
-    sub = `<b>${room}</b> · ` + sub;
-    if (S.tr) sub += ` · ${D.source === "together" ? "view" : "trial"} ${S.tr[0]} of ${S.tr[1]}` + (S.ff ? ` <span class="ffb">${PACE.ffLabel}</span>` : "");
+    if (st === "B" && ENV === "auto" && roomFor("B") !== roomFor("A")) sub = "New room, the apple is not here";
+    sub = `${room}. ` + sub;
+    if (S.tr) sub += `, ${D.source === "together" ? "view" : "trial"} ${S.tr[0]} of ${S.tr[1]}` + (S.ff ? ` <span class="ffb">${PACE.ffLabel}</span>` : "");
   }
   if (capEl.textContent !== cap) { capEl.textContent = cap; capEl.className = cap.length > 70 ? "long" : ""; }
   const se = document.getElementById("capsub"); if (se.innerHTML !== sub) se.innerHTML = sub;
@@ -1826,13 +2391,13 @@ function updateCaption(S) {
   let a = 0, dx = 0;
   if (st !== "intro" && u < PACE.card) { a = clamp(u / 0.25) * (1 - clamp((u - PACE.card + 0.3) / 0.3)); dx = (1 - eOut(u / 0.4)) * -60 + eIO((u - PACE.card + 0.3) / 0.3) * 60; }
   if (st === "intro" && u < PACE.intro) { a = clamp((u - 0.1) / 0.3) * (1 - clamp((u - 1.6) / 0.3)); dx = 0; }
-  card.style.opacity = a.toFixed(3); card.querySelector(".txt").style.transform = `translateX(${dx.toFixed(1)}px)`;
-  card.querySelector(".num").textContent = st === "final" ? "" : info.n + " ·"; card.querySelector(".t").textContent = info.card;
+  card.style.opacity = a.toFixed(3); card.querySelector(".txt").style.transform = "none";
+  card.querySelector(".num").textContent = st === "final" ? "" : String(info.n); card.querySelector(".t").textContent = info.card;
   // fade between rooms
   const prev = TL.segs[TL.segs.indexOf(seg) - 1];
   let fade = 0;
   if (prev && roomFor(prev.st) !== roomFor(st)) fade = bump(clamp(u / 0.7)) ;
-  document.getElementById("fade").style.opacity = (0.9 * fade).toFixed(3);
+  document.getElementById("fade").style.opacity = Math.max(0.95 * fade, 0.82 * a).toFixed(3);
 }
 
 // ============================================================ reward-training montage (together source, step 2)
@@ -1852,11 +2417,11 @@ function buildMontage() {
     cv.style.width = D.camW * z + "px"; cv.style.height = D.camH * z + "px";
     cv.getContext("2d").drawImage(camImage(f.img), 0, 0);
     tile.appendChild(cv);
-    tile.insertAdjacentHTML("beforeend", (f.su ? `<span class="tk">✓ reward</span>` : "") + `<span class="tn">example ${j + 1}</span>`);
+    tile.insertAdjacentHTML("afterbegin", `<span class="tn">example ${j + 1}${f.su ? '<span class="tk">rewarded</span>' : '<span>no reward</span>'}</span>`);
     grid.appendChild(tile);
     MT.push({el: tile, t: TL.fT[i] + seeTiming(f).drop * 0.5, su: f.su, d: TL.fD[i]});
   });
-  STAGES.teach.sub = `${MT.filter(m => m.su).length} example views of the apple, each paired with reward · the only reward it ever gets from us`;
+  STAGES.teach.sub = `${MT.filter(m => m.su).length} example views of the apple, each paired with reward. The only reward it ever gets from us.`;
 }
 function updateMontage() {
   const el = document.getElementById("montage"), dim = document.getElementById("dim");
@@ -1870,7 +2435,7 @@ function updateMontage() {
     m.el.style.opacity = u.toFixed(3); m.el.style.transform = `translateY(${(10 * (1 - eOut(u))).toFixed(1)}px)`;
     m.el.classList.toggle("cur", T >= m.t && T < m.t + m.d);
   });
-  const ms = document.querySelector("#montage .ms"), txt = `apple examples: <b>${k}</b> of ${MT.length} · rewarded: <b>${ks}</b>`;
+  const ms = document.querySelector("#montage .ms"), txt = `apple examples ${k} of ${MT.length}, rewarded ${ks}`;
   if (ms.innerHTML !== txt) ms.innerHTML = txt;
 }
 
@@ -1909,8 +2474,8 @@ function drawAll(dtReal) {
     const showV = (S.st === "final") || (S.done && S.since > 0.3);
     if (showV && S.st !== "test_box") {
       const res = v.run.card, ok = res.reached;
-      const txt = ok ? "✓ walked to the card" : (res.approached_other ? "✗ walked to the cup" :
-        (Math.max(valueAt(v.run, T)[NAMES.indexOf("card")], valueAt(v.run, T)[NAMES.indexOf("cup")]) < v.run.thr ? "✗ nothing here is worth anything to it" : "✗ did not reach the card"));
+      const txt = ok ? "walked to the card" : (res.approached_other ? "walked to the cup" :
+        (Math.max(valueAt(v.run, T)[NAMES.indexOf("card")], valueAt(v.run, T)[NAMES.indexOf("cup")]) < v.run.thr ? "did not go anywhere: nothing here has value to it" : "did not reach the card"));
       if (v.ver.textContent !== txt) v.ver.textContent = txt;
       v.ver.className = "verdict " + (ok ? "yes" : "no");
       v.ver.style.opacity = clamp((S.st === "final" ? 1 : (S.since - 0.3) / 0.4));
@@ -1945,7 +2510,7 @@ if (!HAS_NET) document.querySelector('#cmp option[value="net"]').remove();
 
 // subtitle
 document.getElementById("subtitle").innerHTML =
-  `Fruit-fly mushroom body · <b>${D.wiringLabel}</b> · simulation · <span class="a">one reward from us</span>, <span class="c">everything else it teaches itself</span>`;
+  D.real ? "Simulated dog, real fly wiring (FlyWire v783)" : "Simulated dog, synthetic fly-like wiring";
 
 // ---- start
 const qEnv = Q.get("env"); if (qEnv && (qEnv === "auto" || ROOMS[qEnv])) ENV = qEnv; envSel.value = ENV;
