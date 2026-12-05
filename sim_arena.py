@@ -128,12 +128,14 @@ def features_lcr(img, n_bins=N_BINS):
 
 
 # --------------------------------------------------------------------------- steering
-def steer(brain, img, learn=False, floor=0.02, stop_frac=0.8, margin=1.15):
+def steer(brain, img, learn=False, floor=0.02, stop_frac=0.8, margin=1.15, rel_floor=0.06):
     """Pick a motion command from the brain's predicted value of what is on each side.
 
     Values are small, so: ignore anything under `floor`, then compare sides relatively.
     No learning unless learn=True (then the centre view is fed to brain.step, no reward)."""
     feats = features_lcr(img)
+    # "worth walking to" is judged relative to the best thing it has ever known
+    floor = max(floor, rel_floor * getattr(brain, "v_peak", 0.0))
     if learn:
         brain.step(feats[1])
     seen = [f.sum() > 0 for f in feats]

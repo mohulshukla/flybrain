@@ -183,6 +183,7 @@ class SelfRewardBrain:
         self.usage = np.zeros(K)                   # per-KC usage memory (update gate)
         self.usage_rate = 0.2
         self.prev = None                           # (k, m, innate) of the previous step
+        self.v_peak = 0.0                          # highest value it has ever predicted
 
     def encode(self, x) -> np.ndarray:
         pn = np.asarray(x, float)[self.feat_to_pn]
@@ -220,11 +221,33 @@ class SelfRewardBrain:
         self_dan = self.beta * (self.Fb @ m)
         dan = innate + self_dan
         sign, n = self.w.dan_sign, len(dan)
+        self.v_peak = max(self.v_peak, float(self.mbon_val @ m / self.v_unit))
         return {"value": float(self.mbon_val @ m / self.v_unit),
                 "dopamine": float(dan @ sign / n),
                 "dopamine_innate": float(innate @ sign / n),   # reward we gave it
                 "dopamine_self": float(self_dan @ sign / n),   # reward it gave itself
                 "novelty": float(1.0 / (1.0 + (self.usage * k).sum() / self.k_active))}
+
+    def see(self, views, sugar=0.0, rng=None, patience=3) -> list:
+        """One camera frame that may contain several things (e.g. left / centre / right views).
+
+        The brain glances at each thing in turn and back again (a -> b -> a), like eyes jumping
+        around a scene, so things seen TOGETHER teach each other with the same rule that
+        handles "seen just before". Runs automatically frame after frame: no trial markers
+        needed. An empty frame is skipped; after `patience` empty frames the episode ends.
+        `sugar` is given on every glance of this frame. Returns the step() outputs."""
+        views = [np.asarray(v, float) for v in views if np.sum(v) > 0]
+        if not views:
+            self._empty = getattr(self, "_empty", 0) + 1
+            if self._empty == patience:
+                self.end_episode()
+            return []
+        self._empty = 0
+        order = list(range(len(views)))
+        if rng is not None:
+            rng.shuffle(order)
+        path = order + order[-2::-1] if len(order) > 1 else order  # a b c b a
+        return [self.step(views[i], sugar=sugar) for i in path]
 
     def end_episode(self) -> None:
         """Call when a trial ends (or the view is lost): nothing comes next."""

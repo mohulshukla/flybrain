@@ -1,0 +1,53 @@
+{
+  "_doc": "Single source of truth for room layouts, shared by the Python sim (what the brain's camera sees) and the 3D replay (what the viewer sees). Units: metres. The dog starts at (0, 0) facing +y. Furniture are axis-aligned boxes: centre (x, y), footprint w (along x) by d (along y), height h, colour rgb in 0..1. Keep the working area x in [-0.9, 0.9], y in [-0.3, 1.4] free of furniture.",
+  "bounds": {"x_min": -1.6, "x_max": 1.6, "y_min": -0.8, "y_max": 2.4},
+  "rooms": {
+    "kitchen": {
+      "label": "Kitchen",
+      "floor": {"kind": "tile", "rgb": [0.78, 0.76, 0.72]},
+      "wall_rgb": [0.86, 0.84, 0.78],
+      "furniture": [
+        {"name": "counter", "kind": "counter", "x": 0.2, "y": 2.15, "w": 2.0, "d": 0.5, "h": 0.9, "rgb": [0.60, 0.42, 0.26]},
+        {"name": "fridge", "kind": "fridge", "x": -1.25, "y": 2.05, "w": 0.6, "d": 0.6, "h": 1.7, "rgb": [0.82, 0.84, 0.86]},
+        {"name": "stove", "kind": "stove", "x": 1.3, "y": 1.5, "w": 0.6, "d": 0.6, "h": 0.9, "rgb": [0.22, 0.22, 0.24]},
+        {"name": "table", "kind": "table", "x": -1.25, "y": 0.3, "w": 0.6, "d": 0.9, "h": 0.75, "rgb": [0.66, 0.50, 0.32]},
+        {"name": "bin", "kind": "bin", "x": 1.35, "y": -0.4, "w": 0.3, "d": 0.3, "h": 0.5, "rgb": [0.15, 0.55, 0.50]}
+      ]
+    },
+    "living_room": {
+      "label": "Living room",
+      "floor": {"kind": "wood", "rgb": [0.62, 0.47, 0.32]},
+      "wall_rgb": [0.80, 0.82, 0.84],
+      "furniture": [
+        {"name": "sofa", "kind": "sofa", "x": 0.0, "y": 2.1, "w": 1.8, "d": 0.6, "h": 0.8, "rgb": [0.30, 0.38, 0.52]},
+        {"name": "tv_stand", "kind": "tv_stand", "x": 1.35, "y": 0.6, "w": 0.4, "d": 1.2, "h": 0.5, "rgb": [0.25, 0.20, 0.18]},
+        {"name": "plant", "kind": "plant", "x": -1.3, "y": 1.9, "w": 0.35, "d": 0.35, "h": 1.1, "rgb": [0.20, 0.50, 0.22]},
+        {"name": "armchair", "kind": "armchair", "x": -1.25, "y": 0.2, "w": 0.6, "d": 0.6, "h": 0.8, "rgb": [0.72, 0.36, 0.24]},
+        {"name": "lamp", "kind": "lamp", "x": 1.35, "y": 2.05, "w": 0.25, "d": 0.25, "h": 1.4, "rgb": [0.90, 0.80, 0.50]}
+      ]
+    },
+    "workshop": {
+      "label": "Workshop",
+      "floor": {"kind": "concrete", "rgb": [0.52, 0.52, 0.54]},
+      "wall_rgb": [0.66, 0.66, 0.68],
+      "furniture": [
+        {"name": "workbench", "kind": "workbench", "x": 0.0, "y": 2.15, "w": 2.2, "d": 0.5, "h": 0.9, "rgb": [0.55, 0.40, 0.24]},
+        {"name": "shelves", "kind": "shelves", "x": -1.35, "y": 0.9, "w": 0.4, "d": 1.4, "h": 1.6, "rgb": [0.45, 0.47, 0.50]},
+        {"name": "toolbox", "kind": "toolbox", "x": 1.3, "y": 1.7, "w": 0.5, "d": 0.4, "h": 0.6, "rgb": [0.75, 0.15, 0.12]},
+        {"name": "barrel", "kind": "barrel", "x": 1.3, "y": -0.3, "w": 0.45, "d": 0.45, "h": 0.8, "rgb": [0.16, 0.30, 0.60]}
+      ]
+    },
+    "patio": {
+      "label": "Patio",
+      "floor": {"kind": "grass", "rgb": [0.36, 0.52, 0.28]},
+      "wall_rgb": [0.55, 0.42, 0.30],
+      "furniture": [
+        {"name": "fence", "kind": "fence", "x": 0.0, "y": 2.3, "w": 3.0, "d": 0.1, "h": 1.0, "rgb": [0.56, 0.42, 0.28]},
+        {"name": "planter", "kind": "planter", "x": -1.25, "y": 1.8, "w": 0.5, "d": 0.5, "h": 0.5, "rgb": [0.70, 0.38, 0.28]},
+        {"name": "bench", "kind": "bench", "x": 1.3, "y": 0.8, "w": 0.45, "d": 1.3, "h": 0.5, "rgb": [0.50, 0.36, 0.22]},
+        {"name": "grill", "kind": "grill", "x": -1.25, "y": 0.0, "w": 0.5, "d": 0.5, "h": 1.0, "rgb": [0.14, 0.14, 0.15]}
+      ]
+    }
+  },
+  "stage_rooms": {"teach": "kitchen", "A": "kitchen", "B": "living_room", "ctrl": "living_room", "test": "workshop"}
+}
