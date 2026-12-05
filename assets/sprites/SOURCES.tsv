@@ -1,0 +1,16 @@
+sprite	kind	source	licence
+apple.png	photo cut-out (apple_0.jpg, GrabCut)	https://commons.wikimedia.org/wiki/File:Wet_apple_isolated_on_white.jpg	CC BY 2.0
+orange.png	photo cut-out (orange_0.jpg, GrabCut)	https://commons.wikimedia.org/wiki/File:Orange_Fruit_Close-up.jpg	CC BY-SA 3.0
+cup.png	photo cut-out (cup_b7.jpg, GrabCut)	https://commons.wikimedia.org/wiki/File:Tandem_Mug_with_Redundant_Handles.jpg	CC BY 3.0
+lemon.png	photo cut-out (lemon_b1.jpg, GrabCut)	https://commons.wikimedia.org/wiki/File:Lemon_-_whole_and_split.jpg	CC BY-SA 4.0
+muffin.png	photo cut-out (muffin_0.jpg, GrabCut)	https://commons.wikimedia.org/wiki/File:Plain_vanilla_muffin_in_Tuntorp.jpg	CC BY-SA 4.0
+croissant.png	photo cut-out (croissant_0.jpg, GrabCut)	https://commons.wikimedia.org/wiki/File:Croissant-Petr_Kratochvil.jpg	CC0
+wood_a.jpg	photo floor texture (background_0.jpg)	https://commons.wikimedia.org/wiki/File:Weatherworn_top_of_wooden_table.jpg	CC0
+wood_b.jpg	photo floor texture (background_1.jpg)	https://commons.wikimedia.org/wiki/File:Weatherworn_planks_on_top_of_wooden_table.jpg	CC0
+bowl.png	procedural (cv2, photo_sim.prepare_assets)	-	generated
+bowl_front.png	procedural (cv2, photo_sim.prepare_assets)	-	generated
+box.png	procedural (cv2, photo_sim.prepare_assets)	-	generated
+mat.png	procedural (cv2, photo_sim.prepare_assets)	-	generated
+floor_tile.png	procedural (cv2, photo_sim.prepare_assets)	-	generated
+floor_concrete.png	procedural (cv2, photo_sim.prepare_assets)	-	generated
+wall.png	procedural (cv2, photo_sim.prepare_assets)	-	generated

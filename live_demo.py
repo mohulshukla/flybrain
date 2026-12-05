@@ -150,10 +150,19 @@ class EyesFront:
     blobs[i]["feat"] is the brain's x (length P, PN i <- feature i), feats/fill = largest blob per third."""
 
     def __init__(self, size=160, k_blobs=4, tol=28, pad=0.08, views="blobs", empty_thr=0.8, min_frac=0.006,
-                 max_frac=0.45, mask_crops=True):
+                 max_frac=0.45, mask_crops=True, desc="hybrid", split=True):
         from eyes import Eyes, Proposer
         self.eyes = Eyes(size=size)
         self.prop = Proposer(tol=tol, pad=pad, k=k_blobs, min_frac=min_frac, max_frac=max_frac, mask_crops=mask_crops)
+        # descriptor of each mask (photo_sim.HybridMap): "cnn" = standardised CNN embedding only (eyes.to_pn);
+        # "hybrid" = 0.85 colour/texture code of the masked pixels + 0.15 CNN embedding; "color" = code only.
+        # All go through a FIXED sparse projection + top-5% onto the PNs. hybrid/color also split nested
+        # blobs (fruit in a bowl) by 2-means on Lab chroma (photo_sim.split_blob).
+        self.desc, self.hybrid, self.split = desc, None, None
+        if desc != "cnn":
+            import photo_sim
+            self.hybrid = photo_sim.HybridMap(self.eyes, desc=desc)
+            self.split = photo_sim.split_blob if split else None
         self.views, self.empty_thr = views, empty_thr
         self.bg_thirds = None  # standardised embeddings of the empty scene's thirds (views=thirds)
         self.ms = 0.0          # whole eyes pipeline (resize + proposals + CNN + mapping), last frame
@@ -173,12 +182,19 @@ class EyesFront:
         props, _ = self.prop(rgb, "thirds")
         self.bg_thirds = self.eyes.standardise(self.eyes.embed([p["crop"] for p in props]))
 
-    def describe(self, crops_rgb):
-        """list of RGB crops -> (X (n, P) brain inputs, cosmetic labels, standardised embeddings)"""
-        Z = self.eyes.embed(crops_rgb)
+    def map(self, props, Z):
+        """proposals + their embeddings -> PN drive (the fixed mapping for the chosen --desc)"""
+        if not len(Z):
+            return np.zeros((0, self.P))
+        return self.eyes.to_pn(Z) if self.hybrid is None else self.hybrid(props, Z)
+
+    def describe(self, props):
+        """proposal dicts (crop = CNN input, crop_raw + mask = the object's pixels) -> (X (n, P) brain inputs,
+        cosmetic labels, standardised embeddings)"""
+        Z = self.eyes.embed([p["crop"] for p in props])
         if not len(Z):
             return np.zeros((0, self.P)), [], np.zeros((0, self.eyes.d))
-        return self.eyes.to_pn(Z), self.eyes.labels(), self.eyes.standardise(Z)
+        return self.map(props, Z), self.eyes.labels(), self.eyes.standardise(Z)
 
     def __call__(self, frame_bgr):
         t0 = time.perf_counter()
@@ -187,9 +203,14 @@ class EyesFront:
         img = cv2.resize(big, SIZE, interpolation=cv2.INTER_AREA)
         thirds = self.views == "thirds"
         props, fg = self.prop(rgb, "thirds" if thirds else "auto")
+        if self.split is not None and not thirds:
+            props = [q for p in props for q in self.split(rgb, p)][:self.prop.k + 2]
+        if thirds:  # whole third: every pixel is "the object"
+            for p in props:
+                p["mask"] = np.ones(p["crop_raw"].shape[:2], bool)
         Z = self.eyes.embed([p["crop"] for p in props])
         labels = self.eyes.labels() if len(Z) else []
-        X = self.eyes.to_pn(Z) if len(Z) else np.zeros((0, self.P))
+        X = self.map(props, Z)
         sx, sy = SIZE[0] / WORK[0], SIZE[1] / WORK[1]
         tot = SIZE[0] * SIZE[1]
         blobs, empty = [], []
@@ -556,8 +577,10 @@ class Demo:
 
     # ---- reward training from example photos (--teach DIR [--teach-neg DIR])
     def teach_crops(self, img_bgr, n_aug=4, rng=None):
-        """one photo -> several crops: whole, centre 75%, the salient blob (contrast proposal), n_aug random
-        shifted/scaled crops (light augmentation). Returns RGB crops."""
+        """one photo -> proposal-like dicts {crop (CNN input), crop_raw, mask}: the salient object (contrast
+        proposal: far in colour from the photo's border; its background greyed, as live) plus n_aug randomly
+        shifted / rescaled windows around it (light augmentation). No object found: the whole photo / centre."""
+        from eyes import Proposer, masked_crop
         rng = rng or self.rng
         big = img_bgr
         if max(big.shape[:2]) > 640:
@@ -565,32 +588,45 @@ class Demo:
             big = cv2.resize(big, (int(big.shape[1] * f), int(big.shape[0] * f)), interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(big, cv2.COLOR_BGR2RGB)
         H, W = rgb.shape[:2]
-        out = [rgb, rgb[int(H * .125):int(H * .875), int(W * .125):int(W * .875)]]
-        if self.front:
-            from eyes import Proposer
-            props, _ = Proposer(k=1, max_frac=0.9, pad=0.08, mask_crops=self.front.prop.mask_crops)(rgb, "contrast")
-            if props:
-                out.append(props[0]["crop"])
+        mc = self.front.prop.mask_crops if self.front else True
+        props, _ = Proposer(k=1, max_frac=0.9, pad=0.08, mask_crops=mc, smooth=0)(rgb, "contrast")
+        if not props:
+            out = []
+            for c in (rgb, rgb[int(H * .125):int(H * .875), int(W * .125):int(W * .875)]):
+                out.append({"crop": c, "crop_raw": c, "mask": np.ones(c.shape[:2], bool)})
+            return out
+        p = props[0]
+        out = [p]
+        M = np.zeros((H, W), bool)
+        x0, y0, bw, bh = p["crop_box"]
+        M[y0:y0 + bh, x0:x0 + bw] = p["mask"]
+        bx, by, bww, bhh = p["box"]
         for _ in range(n_aug):
-            s = rng.uniform(0.6, 0.9)
-            h, w = int(H * s), int(W * s)
-            y, x = rng.integers(0, H - h + 1), rng.integers(0, W - w + 1)
-            out.append(rgb[y:y + h, x:x + w])
+            s = rng.uniform(0.85, 1.25) * max(bww, bhh) * 1.16
+            s = int(min(s, H, W))
+            cx = bx + bww / 2 + rng.uniform(-0.1, 0.1) * bww
+            cy = by + bhh / 2 + rng.uniform(-0.1, 0.1) * bhh
+            xa, ya = int(np.clip(cx - s / 2, 0, W - s)), int(np.clip(cy - s / 2, 0, H - s))
+            c, m = rgb[ya:ya + s, xa:xa + s], M[ya:ya + s, xa:xa + s]
+            if m.sum() < 16:
+                continue
+            out.append({"crop": masked_crop(c, m) if mc else c, "crop_raw": c, "mask": m})
         return out
 
     def describe_photo(self, img_bgr, n_aug=4, rng=None):
-        """-> (X (n, n_features), thumbs) for the crops of one photo, through the SAME eyes as the camera"""
-        crops = self.teach_crops(img_bgr, n_aug, rng)
+        """-> (X (n, n_features), thumbs, embeddings) for the crops of one photo, through the SAME eyes as live"""
+        props = self.teach_crops(img_bgr, n_aug, rng)
         E = None
         if self.front:
-            X, _, E = self.front.describe(crops)
+            X, _, E = self.front.describe(props)
         else:  # colour eyes: largest saturated blob of each crop
             X = []
-            for c in crops:
-                ex = extract(cv2.cvtColor(c, cv2.COLOR_RGB2BGR), self.params)
+            for p in props:
+                ex = extract(cv2.cvtColor(p["crop_raw"], cv2.COLOR_RGB2BGR), self.params)
                 X.append(max(ex["blobs"], key=lambda b: b["area"])["feat"] if ex["blobs"] else np.zeros(N_BINS))
             X = np.array(X)
-        thumbs = [cv2.cvtColor(cv2.resize(c, (96, 96), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR) for c in crops]
+        thumbs = [cv2.cvtColor(cv2.resize(p["crop_raw"], (96, 96), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR)
+                  for p in props]
         return X, thumbs, E
 
     def teach(self, pos_paths, neg_paths=(), epochs=3, n_aug=4, name=None):
@@ -782,7 +818,7 @@ def render(demo: Demo, ex, vals_lcr, cmd, W=1280, H=720):
     nsyn, ic = int(demo.brain.mask.sum()), (200, 200, 255)
     if demo.front:
         e = demo.front.eyes
-        _t(c, f"eyes: {e.backbone} {e.size}px", (672, 458), 0.45, ic, 1)
+        _t(c, f"eyes: {e.backbone} {e.size}px, desc {demo.front.desc}", (672, 458), 0.45, ic, 1)
         _t(c, f"  {e.params_features / 1e6:.2f}M conv params, frozen ImageNet", (672, 476), 0.45, ic, 1)
         _t(c, f"eyes {demo.front.ms:4.1f} ms/frame ({len(ex['blobs'])} crops)", (672, 494), 0.45, ic, 1)
         if not demo.front.has_bg:
@@ -1076,7 +1112,14 @@ def main():
     e_.add_argument("--eyes", choices=["pretrained", "color"], default=None,
                     help="pretrained = frozen MobileNetV3-Small crops -> PNs (default when onnxruntime/torch is "
                          "importable); color = 12-bin hue histograms of saturated blobs (the old eyes)")
+    e_.add_argument("--no-split", action="store_true", help="hybrid/color: do not split blobs by colour")
     e_.add_argument("--eyes-size", type=int, default=160, help="CNN input px per crop (default 160)")
+    e_.add_argument("--desc", choices=["hybrid", "color", "cnn"], default="cnn",
+                    help="pretrained eyes: what describes each mask. cnn (default) = standardised CNN embedding; "
+                         "hybrid = 0.85 colour/texture code + 0.15 CNN embedding, nested blobs split by colour "
+                         "(photo_sim.HybridMap); color = that code only. On real photos cnn separated same-coloured "
+                         "objects (orange / croissant / muffin) and kept unseen objects lower; hybrid separates "
+                         "orange from lemon better but confuses orange with croissant")
     e_.add_argument("--eyes-tol", type=float, default=28, help="Lab distance from the empty scene (key b) = object")
     e_.add_argument("--empty-thr", type=float, default=0.8, help="--views thirds: cosine to the empty third = nothing")
     e_.add_argument("--teach", help="folder of photos of the REWARDED thing: reward training before the camera starts")
@@ -1111,9 +1154,10 @@ def main():
     eyes_mode = a.eyes
     if eyes_mode in (None, "pretrained"):
         try:
-            front = EyesFront(size=a.eyes_size, k_blobs=a.k_blobs, tol=a.eyes_tol, views=a.views, empty_thr=a.empty_thr)
+            front = EyesFront(size=a.eyes_size, k_blobs=a.k_blobs, tol=a.eyes_tol, views=a.views, empty_thr=a.empty_thr,
+                              desc=a.desc, split=not a.no_split)
             e = front.eyes
-            print(f"eyes: {e.name} (frozen ImageNet), {e.params_features / 1e6:.2f} M conv params "
+            print(f"eyes: {e.name} (frozen ImageNet), descriptor {a.desc}, {e.params_features / 1e6:.2f} M conv params "
                   f"({e.params_total / 1e6:.2f} M incl. the cosmetic label head), ONNX {e.model_mb:.1f} MB")
         except Exception as ex:
             print("!" * 70 + f"\n!! PRETRAINED EYES UNAVAILABLE ({ex!r})\n!! FALLING BACK TO COLOUR EYES "

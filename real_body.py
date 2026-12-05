@@ -461,14 +461,14 @@ class PretrainedEyes:
     Each proposal becomes a part (x = its PN vector, length P = 685); thirds / fills from its box.
     Crops are cut from the FULL-resolution camera frame when the body is attached (body.last_bgr)."""
 
-    def __init__(self, size=160, k=4):
+    def __init__(self, size=160, k=4, desc="cnn", split=True):
         try:
-            self.front = LD.EyesFront(size=size, k_blobs=k)
+            self.front = LD.EyesFront(size=size, k_blobs=k, desc=desc, split=split)
         except Exception as e:  # noqa: BLE001 - onnxruntime / model export missing
             raise SystemExit(f"--eyes pretrained unavailable ({e!r}). Use --eyes color.")
         self.n_features = self.front.P
         self.body, self.last = None, None
-        log(f"pretrained eyes: {self.front.eyes.name}, {self.n_features} PN inputs")
+        log(f"pretrained eyes: {self.front.eyes.name}, descriptor {desc}, {self.n_features} PN inputs")
 
     def grab_background(self):
         log("pretrained eyes: no background on a moving dog (proposals use contrast to the frame border)")
@@ -1094,6 +1094,9 @@ def main():
     c.add_argument("--mirror", action="store_true")
     v = ap.add_argument_group("eyes / brain")
     v.add_argument("--eyes", choices=("color", "pretrained"), default="color")
+    v.add_argument("--desc", choices=("cnn", "hybrid", "color"), default="cnn",
+                   help="--eyes pretrained: mask descriptor (see live_demo --desc)")
+    v.add_argument("--no-split", action="store_true", help="--desc hybrid/color: do not split blobs by colour")
     v.add_argument("--sat-min", type=float, default=0.50)
     v.add_argument("--val-min", type=float, default=0.25)
     v.add_argument("--min-px", type=int, default=60, help="min blob pixels at 160x120")
@@ -1142,7 +1145,7 @@ def main():
         return motor_test(a)
 
     eyes = ColorEyes(LD.FeatureParams(a.sat_min, a.val_min, a.min_px, True, 40, 6, a.max_blob_frac)) \
-        if a.eyes == "color" else PretrainedEyes()
+        if a.eyes == "color" else PretrainedEyes(desc=a.desc, split=not a.no_split)
     if a.camera_test:
         return camera_test(a, eyes)
 
