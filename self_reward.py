@@ -32,6 +32,7 @@ class MBWiring:
     mbon_dan: np.ndarray  # (M, D) teaching: which dopamine neurons instruct which MBON
     dan_sign: np.ndarray  # (D,) +1 reward (PAM), -1 punishment (PPL1)
     source: str = "synthetic"
+    beta: float = 0.7     # feedback gain that suits this wiring (see real_wiring)
 
 
 def synthetic_wiring(seed=0, P=120, K=2000, M=30, D=40) -> MBWiring:
@@ -52,14 +53,25 @@ def synthetic_wiring(seed=0, P=120, K=2000, M=30, D=40) -> MBWiring:
 def real_wiring(min_syn=5) -> MBWiring:
     """Pull the mushroom body out of FlyWire v783 with the kit's loaders.
 
-    UNTESTED against the raw files (they were not available when this was written).
-    Check the printed counts: expect roughly 5,000 KC, ~100 MBON, ~300 DAN, ~300+ PN.
-    If a count is 0, open the annotation TSV and fix the class / prefix names below.
+    Needs pandas + pyarrow (use kit/.venv/bin/python) and the kit's data in kit/data
+    (852 MB connections file + annotations; `flybrain-data download --required-only`).
+    Checked 2026-12-05: 685 PN, 5,177 KC, 96 MBON, 323 DAN (307 PAM, 16 PPL1);
+    21,509 PN->KC, 21,438 KC->MBON, 465 MBON->DAN and 732 DAN->MBON pairs with >= 5 synapses.
+    All synapses are treated as excitatory (MBON transmitter signs are ignored).
     """
+    import os
+    import sys
+    from pathlib import Path
+
     import pandas as pd
+
+    kit = Path(__file__).resolve().parent / "kit"  # the Neuraffica starter kit, cloned here
+    sys.path.insert(0, str(kit / "packages" / "flybrain-data" / "src"))
     from flybrain_data.build import FILES, _sign_of, default_data_dir, load_edges
 
-    d = default_data_dir()
+    d = Path(os.environ["FLYBRAIN_DATA"]) if "FLYBRAIN_DATA" in os.environ else kit / "data"
+    if not (d / FILES["connections"].name).exists():
+        d = default_data_dir()
     ann = pd.read_csv(d / FILES["annotations"].name, sep="\t", low_memory=False,
                       dtype={"root_id": "int64"})
     ct = ann.cell_type.fillna("").astype(str)
@@ -89,6 +101,10 @@ def real_wiring(min_syn=5) -> MBWiring:
         dan_mbon=W[sl["DAN"], sl["MBON"]], mbon_dan=W[sl["MBON"], sl["DAN"]],
         dan_sign=np.where(np.char.startswith(dan_types.astype(str), "PAM"), 1.0, -1.0),
         source="FlyWire v783",
+        # Feedback gain. The real loop is more diluted than the synthetic one (only 188 of 323
+        # DANs get MBON input), so 0.7 gives ~0.25 value kept per hop; 1.5 gives ~0.5 per hop,
+        # still decaying. Controls built from this wiring inherit the same gain.
+        beta=1.5,
     )
 
 
@@ -126,14 +142,15 @@ def control(w: MBWiring, kind: str, seed=0) -> MBWiring:
 
     if kind == "rewired":  # same in/out degree for every neuron, partners scrambled
         return MBWiring(_rewire(w.kc_pn, g), _rewire(w.mbon_kc, g), _rewire(w.dan_mbon, g),
-                        _rewire(w.mbon_dan, g), w.dan_sign, kind)
+                        _rewire(w.mbon_dan, g), w.dan_sign, kind, w.beta)
     if kind == "rewired_feedback":  # only the self-reward path is scrambled
-        return MBWiring(w.kc_pn, w.mbon_kc, _rewire(w.dan_mbon, g), w.mbon_dan, w.dan_sign, kind)
+        return MBWiring(w.kc_pn, w.mbon_kc, _rewire(w.dan_mbon, g), w.mbon_dan, w.dan_sign, kind,
+                        w.beta)
     if kind == "no_feedback":  # ablation: cut MBON -> DAN, so no self-reward
-        return MBWiring(w.kc_pn, w.mbon_kc, w.dan_mbon * 0, w.mbon_dan, w.dan_sign, kind)
+        return MBWiring(w.kc_pn, w.mbon_kc, w.dan_mbon * 0, w.mbon_dan, w.dan_sign, kind, w.beta)
     if kind == "shuffled":
         return MBWiring(shuf(w.kc_pn), shuf(w.mbon_kc), shuf(w.dan_mbon), shuf(w.mbon_dan),
-                        w.dan_sign, kind)
+                        w.dan_sign, kind, w.beta)
     raise ValueError(kind)
 
 
@@ -143,7 +160,7 @@ def _rows(a):
 
 
 class SelfRewardBrain:
-    def __init__(self, w: MBWiring, n_features: int, sparsity=0.05, beta=0.7, lr=0.3,
+    def __init__(self, w: MBWiring, n_features: int, sparsity=0.05, beta=None, lr=0.3,
                  gated=True, seed=0):
         self.w = w
         K, P = w.kc_pn.shape
@@ -158,7 +175,11 @@ class SelfRewardBrain:
         self.sugar = (w.dan_sign > 0).astype(float)
         self.pain = (w.dan_sign < 0).astype(float)
         self.mbon_val = self.T @ w.dan_sign        # is this MBON taught by reward or punishment
-        self.beta, self.lr, self.gated = beta, lr, gated
+        # Value is reported in units of the innate reward: 1.0 = every output neuron fully
+        # predicts sugar. This makes values comparable across wirings (real, rewired, synthetic).
+        self.v_unit = max(float(self.mbon_val @ (self.T @ self.sugar)), 1e-9)
+        self.beta = w.beta if beta is None else beta
+        self.lr, self.gated = lr, gated
         self.usage = np.zeros(K)                   # per-KC usage memory (update gate)
         self.usage_rate = 0.2
         self.prev = None                           # (k, m, innate) of the previous step
@@ -177,7 +198,7 @@ class SelfRewardBrain:
 
     def value(self, x) -> float:
         """Predicted reward for a view. Steer toward the larger one."""
-        return float(self.mbon_val @ self.mbon(self.encode(x)) / max(len(self.mbon_val), 1))
+        return float(self.mbon_val @ self.mbon(self.encode(x)) / self.v_unit)
 
     def _learn(self, future_m) -> None:
         """Teach the PREVIOUS state: its reward plus what the brain predicts comes next."""
@@ -199,7 +220,7 @@ class SelfRewardBrain:
         self_dan = self.beta * (self.Fb @ m)
         dan = innate + self_dan
         sign, n = self.w.dan_sign, len(dan)
-        return {"value": float(self.mbon_val @ m / len(m)),
+        return {"value": float(self.mbon_val @ m / self.v_unit),
                 "dopamine": float(dan @ sign / n),
                 "dopamine_innate": float(innate @ sign / n),   # reward we gave it
                 "dopamine_self": float(self_dan @ sign / n),   # reward it gave itself
