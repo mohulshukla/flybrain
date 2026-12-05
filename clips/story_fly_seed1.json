@@ -1,0 +1,40 @@
+{
+ "name": "story_fly_seed1",
+ "seed": 1,
+ "compare": null,
+ "search": "explore",
+ "tps": 16,
+ "duration_s": 259.6,
+ "frames": 6609,
+ "stages": [
+  [
+   0.0,
+   "train"
+  ],
+  [
+   2.7,
+   "check"
+  ],
+  [
+   5.6,
+   "kitchen"
+  ],
+  [
+   57.1,
+   "workshop"
+  ],
+  [
+   109.7,
+   "mat_room"
+  ],
+  [
+   169.2,
+   "living_room"
+  ],
+  [
+   221.5,
+   "tests"
+  ]
+ ],
+ "note": "stage times found from the title cards; rebuilt from saved frames"
+}

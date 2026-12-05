@@ -1,0 +1,40 @@
+{
+ "name": "story_vs_network_seed1",
+ "seed": 1,
+ "compare": "mlp",
+ "search": "explore",
+ "tps": 16,
+ "duration_s": 270.7,
+ "frames": 7003,
+ "stages": [
+  [
+   0.0,
+   "train"
+  ],
+  [
+   2.5,
+   "check"
+  ],
+  [
+   5.2,
+   "kitchen"
+  ],
+  [
+   58.7,
+   "workshop"
+  ],
+  [
+   112.9,
+   "mat_room"
+  ],
+  [
+   177.8,
+   "living_room"
+  ],
+  [
+   230.6,
+   "tests"
+  ]
+ ],
+ "note": "stage times found from the title cards; rebuilt from saved frames"
+}

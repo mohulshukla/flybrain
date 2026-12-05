@@ -1,0 +1,29 @@
+{
+ "name": "story_photo_eyes_seed1",
+ "seed": 1,
+ "compare": null,
+ "eyes": "photo",
+ "search": null,
+ "tps": 14.0,
+ "duration_s": 519.9,
+ "frames": 7700,
+ "stages": [
+  [
+   0.0,
+   "train"
+  ],
+  [
+   7.2,
+   "check"
+  ],
+  [
+   9.7,
+   "kitchen"
+  ],
+  [
+   227.8,
+   "workshop"
+  ]
+ ],
+ "page_text_at_end": "Self-rewarding fly brain\nReal fly wiring, FlyWire v783\nLive, run 1, seed 1, tick 2212, 14 ticks/s\nfly brain\nwhat the brain sees\napple0.28\nbowl0.05\nbox0.03\norange0.07\nmat0.02\ncup0.02\nReward training\nPhoto 50. Apple photos come with sugar (20 so far); other photos get nothing.\nsugar\nno reward\nno reward\nno reward\nno reward\nno reward\nsugar\nsugar\nsugar\nno reward\nno reward\nsugar\nno reward\nno reward\nno reward\nsugar\nsugar\nsugar\nno reward\nno reward\nno reward\nno reward\nsugar\nno reward\nsugar\nno reward\nsugar\nsugar\nno reward\nno reward\n5Patio: an empty bowl on a blue mat\n1 Reward training\n2 Apple check\n3 Kitchen\n4 Workshop\n5 Patio\n6 Living room\n7 Tests\nPatio: an empty bowl on a blue matheading for something it values\nPatio. Put down 3 of 3. In view: mat, bowl.\n27\nrewards from us\n736\ntimes it rewarded itself\nHow much it values each object\ndotted: 10% of the apple\nReward signal (dopamine)"
+}

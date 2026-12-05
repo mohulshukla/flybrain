@@ -1,3 +1,4 @@
+import threading, os
 """Record the live demo page to MP4 clips (headless Chrome screencast -> ffmpeg).
 
     python3 record_clips.py NAME --seed 3 [--compare cut|mlp|lineartd] [--eyes photo] [--search turn]
@@ -47,7 +48,9 @@ try:
         pg.goto(f"{base}/?{a.query}"); pg.wait_for_timeout(2500)
         cdp = pg.context.new_cdp_session(pg)
         assert pg.evaluate("innerHeight") == a.h, pg.evaluate("[innerWidth, innerHeight]")
+        stopping = []
         def on_frame(ev):
+            if stopping: return
             p = fdir / f"{len(frames):06d}.jpg"
             p.write_bytes(base64.b64decode(ev["data"])); frames.append((ev["metadata"]["timestamp"], p))
             cdp.send("Page.screencastFrameAck", {"sessionId": ev["sessionId"]})
@@ -59,31 +62,35 @@ try:
             pg.wait_for_timeout(400)
             st = get("/state")
             if st["stage"] != last:
-                last = st["stage"]; stages.append((time.time(), last))
+                last = st["stage"]; stages.append((time.time(), last)); (fdir / "stages.json").write_text(json.dumps(stages))
             if st.get("done") and done_at is None: done_at = time.time()
             if done_at and time.time() - done_at > 6: break
-        cdp.send("Page.stopScreencast"); pg.wait_for_timeout(300)
-        results = pg.evaluate("document.body.innerText")
-        br.close()
+        stopping.append(1)
+        if len(frames) < 5: raise SystemExit("no frames captured")
+        ts0 = frames[0][0]
+        lst = fdir / "list.txt"
+        with open(lst, "w") as f:
+            for i, (t, p) in enumerate(frames):
+                d = (frames[i + 1][0] - t) if i + 1 < len(frames) else 0.04
+                f.write(f"file '{p}'\nduration {max(d, 0.001):.4f}\n")
+            f.write(f"file '{frames[-1][1]}'\n")
+        full = out / f"{a.name}.mp4"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-vf", f"fps=30,scale={a.w}:{a.h}:force_original_aspect_ratio=decrease,pad={a.w}:{a.h}:(ow-iw)/2:(oh-ih)/2:color=0xEEE8DC,format=yuv420p",
+                        "-c:v", "libx264", "-crf", "18", "-preset", "veryfast", str(full)], check=True)
+        dur = frames[-1][0] - ts0
+        # stage cut points: wall time -> video time (screencast timestamps are epoch seconds)
+        cuts = [(max(0.0, t - ts0 - 0.6), s) for t, s in stages if s]
+        meta = {"name": a.name, "seed": a.seed, "compare": a.compare, "eyes": a.eyes, "search": a.search, "tps": a.tps,
+                "duration_s": round(dur, 1), "frames": len(frames), "stages": [(round(t, 1), s) for t, s in cuts],
+                "page_text_at_end": ""}
+        (out / f"{a.name}.json").write_text(json.dumps(meta, indent=1))
+        try:
+            threading.Timer(8, lambda: (srv.terminate(), os._exit(0))).start()      # teardown has hung before: never wait on it
+            meta["page_text_at_end"] = pg.evaluate("document.body.innerText")[:1500]
+            (out / f"{a.name}.json").write_text(json.dumps(meta, indent=1))
+        except Exception: pass
+        srv.terminate()
+        print(json.dumps({k: meta[k] for k in ("name", "duration_s", "frames", "stages")}))
+        sys.stdout.flush(); os._exit(0)
 finally:
     srv.terminate()
-
-if len(frames) < 5: sys.exit("no frames captured")
-ts0 = frames[0][0]
-lst = fdir / "list.txt"
-with open(lst, "w") as f:
-    for i, (t, p) in enumerate(frames):
-        d = (frames[i + 1][0] - t) if i + 1 < len(frames) else 0.04
-        f.write(f"file '{p}'\nduration {max(d, 0.001):.4f}\n")
-    f.write(f"file '{frames[-1][1]}'\n")
-full = out / f"{a.name}.mp4"
-subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-vf", f"fps=30,scale={a.w}:{a.h}:force_original_aspect_ratio=decrease,pad={a.w}:{a.h}:(ow-iw)/2:(oh-ih)/2:color=0xEEE8DC,format=yuv420p",
-                "-c:v", "libx264", "-crf", "18", "-preset", "veryfast", str(full)], check=True)
-dur = frames[-1][0] - ts0
-# stage cut points: wall time -> video time (screencast timestamps are epoch seconds)
-cuts = [(max(0.0, t - ts0 - 0.6), s) for t, s in stages if s]
-meta = {"name": a.name, "seed": a.seed, "compare": a.compare, "eyes": a.eyes, "search": a.search, "tps": a.tps,
-        "duration_s": round(dur, 1), "frames": len(frames), "stages": [(round(t, 1), s) for t, s in cuts],
-        "page_text_at_end": results[:1500]}
-(out / f"{a.name}.json").write_text(json.dumps(meta, indent=1))
-print(json.dumps({k: meta[k] for k in ("name", "duration_s", "frames", "stages")}))

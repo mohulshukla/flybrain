@@ -1,0 +1,40 @@
+{
+ "name": "story_vs_loopcut_seed1",
+ "seed": 1,
+ "compare": "cut",
+ "search": "explore",
+ "tps": 16,
+ "duration_s": 295.7,
+ "frames": 8481,
+ "stages": [
+  [
+   0.0,
+   "train"
+  ],
+  [
+   3.4,
+   "check"
+  ],
+  [
+   6.4,
+   "kitchen"
+  ],
+  [
+   64.8,
+   "workshop"
+  ],
+  [
+   127.5,
+   "mat_room"
+  ],
+  [
+   203.2,
+   "living_room"
+  ],
+  [
+   263.8,
+   "tests"
+  ]
+ ],
+ "note": "stage times found from the title cards; rebuilt from saved frames"
+}

@@ -1,0 +1,69 @@
+{
+ "name": "story_fly_seed4",
+ "seed": 4,
+ "compare": null,
+ "eyes": null,
+ "search": null,
+ "tps": 16.0,
+ "duration_s": 272.4,
+ "frames": 4946,
+ "stages": [
+  [
+   0.0,
+   "train"
+  ],
+  [
+   1.4,
+   "check"
+  ],
+  [
+   3.5,
+   "kitchen"
+  ],
+  [
+   59.0,
+   "living_room"
+  ],
+  [
+   111.0,
+   "workshop"
+  ],
+  [
+   167.1,
+   "mat_room"
+  ],
+  [
+   246.1,
+   "orange_in_bowl_vs_orange_in_cup"
+  ],
+  [
+   248.3,
+   "mat_vs_cup"
+  ],
+  [
+   249.6,
+   "box_vs_cup"
+  ],
+  [
+   253.1,
+   "orange_vs_cup"
+  ],
+  [
+   255.3,
+   "headline"
+  ],
+  [
+   257.6,
+   "bowl_vs_cup"
+  ],
+  [
+   263.8,
+   "apple_vs_cup"
+  ],
+  [
+   265.7,
+   "done"
+  ]
+ ],
+ "page_text_at_end": "Self-rewarding fly brain\nReal fly wiring, FlyWire v783\nRun finished, run 1, seed 4, tick 3236\nfly brain\nwhat the brain sees\napple0.24\nbowl0.13\nbox0.04\norange0.20\ncup0.04\nmat0.05\nReward training\nPhoto 30. Apple photos come with sugar (20 so far); other photos get nothing.\nno reward\nsugar\nsugar\nsugar\nsugar\nsugar\nsugar\nno reward\nsugar\nsugar\nno reward\nno reward\nno reward\nno reward\nsugar\nsugar\nsugar\nsugar\nsugar\nno reward\nsugar\nsugar\nsugar\nno reward\nsugar\nno reward\nsugar\nsugar\nsugar\nno reward\n7Test (patio, learning off): apple vs cup\n1 Reward training\n2 Apple check\n3 Kitchen\n4 Living room\n5 Workshop\n6 Patio\n7 Tests\nTest (patio, learning off): apple vs cup\nRun finished. Fly brain: main test, went to the orange in a bowl; target first in 5 of 5 tests.\n29\nrewards from us\n738\ntimes it rewarded itself\nHow much it values each object\ndotted: 10% of the apple\nReward signal (dopamine)\nTests in the patio, learning off\nMain test, bowl with an orange or a cup: fly brain went to the orange in a bowl\nOther tests: fly brain 4 of 4\nControl: Fly brain walked to the box, which it should ignore.\ndetails"
+}

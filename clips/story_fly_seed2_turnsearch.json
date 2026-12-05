@@ -1,0 +1,40 @@
+{
+ "name": "story_fly_seed2_turnsearch",
+ "seed": 2,
+ "compare": null,
+ "search": "turn",
+ "tps": 16,
+ "duration_s": 266.1,
+ "frames": 6869,
+ "stages": [
+  [
+   0.0,
+   "train"
+  ],
+  [
+   2.8,
+   "check"
+  ],
+  [
+   5.5,
+   "kitchen"
+  ],
+  [
+   58.5,
+   "mat_room"
+  ],
+  [
+   113.0,
+   "living_room"
+  ],
+  [
+   171.5,
+   "workshop"
+  ],
+  [
+   224.9,
+   "tests"
+  ]
+ ],
+ "note": "stage times found from the title cards; rebuilt from saved frames"
+}

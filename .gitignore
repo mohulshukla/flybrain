@@ -1,2 +1,4 @@
 brain_state.npz
 __pycache__/
+clips/*.mp4
+clips/parts/
