@@ -585,7 +585,19 @@ TEMPLATE_LIVE = r"""<!DOCTYPE html>
 #side .ctrs { padding-bottom:6px; }
 #side .ctr .n { font-size:34px; }
 #side .gh { font-size:17px; margin:24px 0 6px; }
-#g1 { height:470px; } #g2 { height:92px; }
+#g1 { flex:1 1 0; min-height:280px; height:auto; } #g2 { height:92px; flex:none; }
+/* test results: a few plain lines, full table behind "details" */
+#testsBox { display:none; flex:none; margin-top:20px; border-top:1px solid var(--rule); padding-top:8px; }
+#testsBox.on { display:block; }
+#testsBox .th { font-size:17px; margin-bottom:6px; }
+#testsBox .ln { font-size:14.5px; line-height:1.5; color:var(--ink); }
+#testsBox .ln.mut { color:var(--ink2); }
+#testsBox .ln.warn { color:var(--ink); }
+#testsBox details { margin-top:4px; font-size:13px; color:var(--ink3); }
+#testsBox summary { cursor:pointer; color:var(--ink3); font-size:13px; list-style:none; display:inline-block; border-bottom:1px solid var(--rule); }
+#testsBox summary::-webkit-details-marker { display:none; }
+#testsBox summary:hover { color:var(--ink); border-bottom-color:var(--ink2); }
+#testsBox details table { margin-top:6px; }
 table.tb { width:100%; border-collapse:collapse; font-size:14.5px; table-layout:auto; }
 .tb th { font-weight:400; font-size:12.5px; color:var(--ink3); text-align:left; padding:0 0 3px; border-bottom:1px solid var(--rule); white-space:nowrap; }
 .tb td { height:21px; padding:0 8px 0 0; border-bottom:1px solid var(--paper2); white-space:nowrap; }
@@ -598,11 +610,29 @@ table.tb { width:100%; border-collapse:collapse; font-size:14.5px; table-layout:
 .tb td.rs { color:var(--ink); font-size:14px; }
 .tb tr.head td { height:27px; font-size:15.5px; font-weight:600; }
 #fn { font-size:12px; line-height:1.35; margin-top:auto; padding-top:6px; }
-#foot select, #foot button { font-size:13px; }
 #card .txt { font-size:40px; max-width:1100px; text-align:center; line-height:1.2; }
 #act { font-size:18px; color:var(--ink2); margin-left:16px; }
+/* control strip: plain bordered buttons and selects of one height, grouped by thin rules */
+#capbox { top:942px; }
+#side { height:960px; }
+#foot { height:40px; gap:0; opacity:1; font-size:13px; color:var(--ink3); border-top:1px solid var(--rule); }
+#foot .grp { display:flex; align-items:center; gap:6px; padding:0 14px; height:26px; border-left:1px solid var(--rule); }
+#foot .grp:first-child, #foot .sp + .grp { border-left:0; padding-left:0; }
+#foot .grp:last-child { padding-right:0; }
 #foot .sp { flex:1; }
-#foot.pin { opacity:1; }
+#foot label.sel { display:flex; align-items:center; gap:6px; color:var(--ink3); }
+#foot button, #foot select { font:inherit; font-size:13px; line-height:1; height:26px; margin:0; padding:0 11px; color:var(--ink); background:var(--paper);
+  border:1px solid var(--rule); border-radius:0; cursor:pointer; text-decoration:none; transition:background-color .12s, border-color .12s; }
+#foot select { -webkit-appearance:none; appearance:none; padding:0 26px 0 9px;
+  background:var(--paper) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='5'%3E%3Cpath d='M0 0l4.5 5L9 0z' fill='%235d574c'/%3E%3C/svg%3E") no-repeat right 9px center; }
+#foot button:hover, #foot select:hover { border-color:var(--ink2); background-color:var(--paper2); }
+#foot button:active { background-color:var(--rule); }
+#foot button:focus-visible, #foot select:focus-visible { outline:1px solid var(--ink); outline-offset:1px; }
+#foot button.on { background-color:var(--ink); border-color:var(--ink); color:var(--paper); }
+#foot button.on:hover { background-color:var(--ink2); border-color:var(--ink2); }
+#foot button.sm { height:22px; font-size:12px; padding:0 8px; color:var(--ink2); }
+#bPause { min-width:76px; }
+
 .view.placing { cursor:crosshair; pointer-events:auto; }
 </style>
 </head>
@@ -636,20 +666,29 @@ table.tb { width:100%; border-collapse:collapse; font-size:14.5px; table-layout:
     <canvas class="g" id="g1"></canvas>
     <div class="gh">Reward signal (dopamine)</div>
     <canvas class="g" id="g2"></canvas>
-    <div class="gh">Tests in the patio, learning off</div>
-    <table class="tb" id="tests"></table>
+    <div id="testsBox">
+      <div class="th">Tests in the patio, learning off</div>
+      <div id="testsSum"></div>
+      <details id="testsDet"><summary>details</summary><table class="tb" id="tests"></table></details>
+    </div>
   </div>
   <div id="foot">
-    <button id="bPause">Pause</button>
-    <button id="bStep">Step</button>
-    <label>Speed <select id="speed"><option value="2">2 ticks/s</option><option value="4">4 ticks/s</option><option value="8">8 ticks/s</option><option value="16">16 ticks/s</option><option value="40">40 ticks/s</option><option value="0">as fast as it can</option></select></label>
-    <button id="bCut">Cut the self-reward loop</button>
-    <button id="bSkip">Skip this stage</button>
-    <label>Place <select id="place"><option value="">nothing</option></select></label>
-    <button id="bRemove">Remove it</button>
+    <div class="grp">
+      <button id="bPause" title="Pause or resume (space)">Pause</button>
+      <button id="bStep" title="Advance one tick (s)">Step</button>
+      <label class="sel">Speed <select id="speed"><option value="2">2 ticks/s</option><option value="4">4 ticks/s</option><option value="8">8 ticks/s</option><option value="16">16 ticks/s</option><option value="30">30 ticks/s</option><option value="40">40 ticks/s</option><option value="0">as fast as it can</option></select></label>
+    </div>
+    <div class="grp"><button id="bCut" aria-pressed="false" title="Cut or restore the self-reward loop (x)">Cut the self-reward loop</button></div>
+    <div class="grp">
+      <label class="sel">Place <select id="place"><option value="">nothing</option></select></label>
+      <button id="bRemove" title="Remove the selected object">Remove</button>
+    </div>
+    <div class="grp"><button id="bSkip" class="sm" title="End this stage now (n)">Skip stage</button></div>
     <span class="sp"></span>
-    <button id="bSame">Same seed again</button>
-    <button id="bNew">New run</button>
+    <div class="grp">
+      <button id="bSame" title="Restart with the same seed (shift R)">Replay seed</button>
+      <button id="bNew" title="Restart with a new seed (r)">New run</button>
+    </div>
   </div>
 </div>
 <script type="text/plain" id="three-src">/*__THREE__*/</script>
@@ -659,7 +698,8 @@ const D = /*__DATA__*/null;
 
 // ============================================================ pacing / look (edit freely)
 const LIVE = {
-  cardSec: 2.4,        // title card on each new stage (wall-clock seconds)
+  cardSec: 2.4,        // title card on each new stage (wall-clock seconds; shorter at high tick rates, see cardHold)
+  catchUp: 2.5,        // after a card, buffered ticks play back at most this many times faster than real time
   flashSec: 0.7,       // line of sight brightens this long after dopamine
   selfFrac: 0.02,      // a tick counts as "it rewarded itself" when ds > selfFrac x the largest sugar dopamine seen
   thrFrac: 0.10,       // "worked out": value above thrFrac x the apple's value after reward training
@@ -702,6 +742,7 @@ let lastFrameWall = 0;
 
 function resetAll(h) {
   HELLO = h; NAMES = h.names; CAT = h.catalogue || {};
+  setupCam(h);
   D.colours = Object.fromEntries(Object.entries(CAT).map(([n, c]) => [n, c.rgb.map(v => Math.round(v * 255))]));
   D.rooms = h.rooms; ROOMS = h.rooms.rooms;
   H = []; MARKS = []; trainTiles = []; trail = []; maxDi = 1e-9; selfCount = 0; firstSeen = {}; crossed = {};
@@ -713,7 +754,7 @@ function resetAll(h) {
   syncSel();
   if (h.last) addFrame(h.last, true);
   buildSegs(); buildLearn(); buildTests(); buildPlace(); setStatic();
-  if (H.length < 3 && cur) card = {st: cur.st, text: cur.cap, at: performance.now()};
+  if (H.length < 3 && cur) { const t = performance.now(); card = {st: cur.st, text: cur.cap, at: t, from: t, shown: true, hold: cardHold()}; }
   dirtyG = dirtySide = true;
   document.getElementById("wait").style.display = "none";
 }
@@ -737,7 +778,7 @@ function noteCrossing(c) {
 }
 function addMark(m, quiet) {
   MARKS.push(m);
-  if (m.kind === "stage" && !quiet) card = {st: m.st, text: m.cap, at: performance.now()};
+  if (m.kind === "stage" && !quiet) card = {st: m.st, text: m.cap, at: performance.now(), shown: false, hold: cardHold()};
   if (m.kind === "putdown" || m.kind === "stage") trail = [];
   if (m.kind === "test_result" && !quiet && m.cmp && m.cmp.path && m.cmp.path.length > 1) CMP_PATH = {path: m.cmp.path, at: performance.now()};
   if (m.kind === "putdown") for (const o of m.ob || []) if (firstSeen[o[0]] == null) firstSeen[o[0]] = m.st;
@@ -752,24 +793,54 @@ function addFrame(f, quiet) {
   prev = cur; cur = f; curAt = now;
   if (!quiet) addCompact({tick: f.tick, st: f.st, di: f.di, ds: f.ds, su: f.su, v: f.v, cvm: cvMap(f.cmp), cut: f.cut});
   for (const n of f.seen || []) if (firstSeen[n] == null) firstSeen[n] = f.st;
-  if (f.k === "look" && f.img) { trainTiles.push({img: f.img, su: f.su}); if (trainTiles.length > LIVE.maxTiles) trainTiles.shift(); MONT_DIRTY = true; }
+  if (f.k === "look" && f.img) { trainTiles.push({img: f.img, su: f.su}); if (trainTiles.length > (PHOTO ? 30 : LIVE.maxTiles)) trainTiles.shift(); MONT_DIRTY = true; }
   if (f.dog && f.k !== "look") { trail.push([f.dog[0], f.dog[1]]); if (trail.length > 4000) trail.shift(); }
   if (f.di > 0) flash = {col: US, k: 1, at: now};
   else if (f.ds > LIVE.selfFrac * maxDi && f.ds > 0) flash = {col: SELF, k: clamp(f.ds / Math.max(0.3, maxDi)), at: now};
   if (!quiet && (f.ate || f.eaten || f.act === "climb") && f.k !== "look") noteEat(f, prev, now);
   if (f.dog && prev && prev.dog && Math.hypot(f.dog[0] - prev.dog[0], f.dog[1] - prev.dog[1]) > 0.25) prev = null;  // put down: no slide
-  pendingImg = f.img;
+  if (f.img) pendingImg = f;
   dirtyG = dirtySide = true;
 }
 
 // ---- THE single intake point: any source (SSE, a websocket, a saved log) calls ingest(type, data)
+// Frames and marks go through one ordered queue. While a title card is up the scene holds still (the stage's first
+// frame, the put-down pose, is shown under the card) and everything after it waits in the queue; when the card has
+// cleared, the queue plays back in order, faster while it is long, so the page catches up. Nothing is dropped.
+const QUEUE = [];
+let nextRel = 0, arrGap = 125, lastArr = 0;
 function ingest(type, d) {
-  if (type === "hello") return resetAll(d);
+  if (type === "hello") { QUEUE.length = 0; nextRel = 0; return resetAll(d); }
   if (!HELLO || (d.run != null && HELLO.run != null && d.run !== HELLO.run && type !== "state")) return;
-  if (type === "frame") addFrame(d);
-  else if (type === "mark") addMark(d);
+  if (type === "frame" || type === "mark") {
+    if (type === "frame") { const t = performance.now(); if (lastArr) arrGap = lerp(arrGap, clamp(t - lastArr, 1, 1500), 0.2); lastArr = t; }
+    QUEUE.push([type, d]); drain(performance.now());
+  }
   else if (type === "state" || type === "heartbeat") { STATE = d; syncSel(); dirtySide = true; }
 }
+const CARD_FADE = 0.35; let CARD_O = 0;
+function holding(now) { return !!(card && card.shown && now < card.from + (card.hold + CARD_FADE) * 1000); }
+function drain(now) {
+  if (!QUEUE.length) return;
+  const base = STATE.tps > 0 ? 1000 / STATE.tps : arrGap;
+  if (nextRel < now - 100) nextRel = now - 100;      // after a stall, do not burst more than ~100 ms worth
+  let n = 0;
+  while (QUEUE.length && n < 400) {
+    if (card && !card.shown) {                          // the stage's first frame goes up under the card, then hold
+      const [t, d] = QUEUE.shift(); n++;
+      if (t === "mark") { addMark(d); continue; }
+      addFrame(d); card.shown = true; card.from = now; nextRel = now; continue;
+    }
+    if (holding(now)) return;
+    if (QUEUE[0][0] === "mark") { addMark(QUEUE.shift()[1]); n++; continue; }
+    if (now < nextRel) return;
+    const backlog = QUEUE.reduce((a, q) => a + (q[0] === "frame"), 0);
+    addFrame(QUEUE.shift()[1]); n++;
+    nextRel += backlog <= 1 ? 0 : base / Math.min(LIVE.catchUp, 1 + backlog * base / 1000);   // live: no delay; backlog: up to catchUp x real time
+  }
+}
+// how long a title card holds: shorter at high tick rates so the backlog it builds stays small
+function cardHold() { const tps = STATE.tps || 0; return tps === 0 ? 0.7 : tps >= 40 ? 0.9 : tps >= 24 ? 1.2 : tps >= 12 ? 1.7 : LIVE.cardSec; }
 
 // ---- source: Server-Sent Events from demo_live.py (same origin first, then localhost:8792)
 let SERVER = Q.get("server") || D.server || "";
@@ -996,9 +1067,9 @@ const WORLD = new LiveWorld();
 
 // one view: label layer + camera strip
 const view = document.createElement("div"); view.className = "view"; Object.assign(view.style, {left: 0, top: 0, width: WW + "px", height: WH + "px"});
-view.innerHTML = '<div class="vlab" id="vlab">fly brain</div><div class="cam"><canvas width="96" height="24"></canvas><span>what the brain sees</span></div>';
+view.innerHTML = '<div class="vlab" id="vlab">fly brain</div><div class="cam"><canvas width="192" height="48"></canvas><span>what the brain sees</span></div>';
 viewsEl.appendChild(view);
-const camCv = view.querySelector(".cam canvas"); camCv.style.width = "288px"; camCv.style.height = "72px";
+const camCv = view.querySelector(".cam canvas"); camCv.style.width = "288px"; camCv.style.height = "72px"; camCv.style.background = "transparent";
 const camCtx = camCv.getContext("2d");
 const _v = new THREE.Vector3(), LAB = {};
 function drawLabels(specs) {
@@ -1014,25 +1085,55 @@ function drawLabels(specs) {
   }
   for (const k in LAB) if (!seen.has(k)) LAB[k].style.opacity = 0;
 }
-function showImg(b64, ctx, w, h) {
-  const im = new Image(); im.onload = () => { ctx.imageSmoothingEnabled = false; ctx.drawImage(im, 0, 0, w, h); };
-  im.src = "data:image/png;base64," + b64;
+// camera: colour mode = 96x24 PNG strip; photo mode = 320x240 JPEG with each segmented part's outline (poly) and value
+let CAM = {w: 96, h: 24, img_fmt: "png"}, PHOTO = false, TILE = {w: 192, h: 48};
+function setupCam(h) {
+  CAM = Object.assign({w: 96, h: 24, img_fmt: "png"}, h.cam || {});
+  PHOTO = h.eyes === "photo" || CAM.img_fmt === "jpeg";
+  const dw = PHOTO ? 300 : CAM.w * 3, dh = Math.round(dw * CAM.h / CAM.w);
+  camCv.width = dw * 2; camCv.height = dh * 2; camCv.style.width = dw + "px"; camCv.style.height = dh + "px";
+  TILE = PHOTO ? {w: 132, h: Math.round(132 * CAM.h / CAM.w)} : {w: 192, h: 48};
+  montEl.querySelector(".grid").innerHTML = ""; montEl.querySelector(".grid").style.gridTemplateColumns = `repeat(${PHOTO ? 5 : 4}, auto)`;
+}
+const imgSrc = b64 => `data:image/${CAM.img_fmt === "jpeg" ? "jpeg" : "png"};base64,` + b64;
+function showImg(b64, ctx, w, h, after) {
+  const im = new Image();
+  im.onload = () => { ctx.imageSmoothingEnabled = PHOTO; ctx.drawImage(im, 0, 0, w, h); if (after) after(ctx, w / CAM.w, h / CAM.h); };
+  im.src = imgSrc(b64);
+}
+function camParts(f) {   // outlines + values of the parts the eyes segmented this tick (photo mode)
+  const look = (f.look || []).filter(L => L.poly && L.poly.length > 2);
+  return (ctx, sx, sy) => {
+    // canvas is drawn at 2x: 2 px line = 1 css px; 22 px text = 11 css px on a paper tab (like the 3D labels)
+    ctx.font = FONT(22); ctx.textBaseline = "middle";
+    for (const L of look) {
+      const col = L.n && L.n !== "?" && D.colours[L.n] ? lineCol(L.n) : INK;
+      ctx.lineWidth = 2; ctx.strokeStyle = col; ctx.beginPath();
+      L.poly.forEach(([px, py], i) => i ? ctx.lineTo(px * sx, py * sy) : ctx.moveTo(px * sx, py * sy)); ctx.closePath(); ctx.stroke();
+      if (L.v != null && L.v >= 0) {
+        const bx = L.box ? L.box[0] : Math.min(...L.poly.map(p => p[0])), by = L.box ? L.box[1] : Math.min(...L.poly.map(p => p[1]));
+        const t = L.v.toFixed(2), tw = ctx.measureText(t).width, x = clamp(bx * sx, 0, ctx.canvas.width - tw - 10), y = Math.max(15, by * sy - 16);
+        ctx.fillStyle = "rgba(239,233,220,0.86)"; ctx.fillRect(x, y - 14, tw + 10, 28);
+        ctx.fillStyle = INK; ctx.fillText(t, x + 5, y + 1);
+      }
+    }
+  };
 }
 
 // ---- training montage (the actual photos the brain was shown, in order)
 const montEl = document.getElementById("montage"), dimEl = document.getElementById("dim");
 function updateMontage() {
   const on = cur && cur.k === "look";
-  montEl.style.opacity = on ? 1 : 0; dimEl.style.opacity = on ? 0.94 : 0;
+  montEl.style.opacity = on ? 1 - CARD_O : 0; dimEl.style.opacity = on ? 0.94 * (1 - CARD_O) : 0;   // the card goes first
   if (!on || !MONT_DIRTY) return; MONT_DIRTY = false;
   const grid = montEl.querySelector(".grid");
   while (grid.children.length < trainTiles.length) {
     const t = document.createElement("div"); t.className = "tile"; t.style.opacity = 1;
-    t.innerHTML = '<canvas width="96" height="24" style="width:192px;height:48px"></canvas><div class="tn"></div>'; grid.appendChild(t);
+    t.innerHTML = `<canvas width="${TILE.w}" height="${TILE.h}" style="width:${TILE.w}px;height:${TILE.h}px"></canvas><div class="tn"></div>`; grid.appendChild(t);
   }
   while (grid.children.length > trainTiles.length) grid.removeChild(grid.lastChild);
   trainTiles.forEach((tt, i) => { const t = grid.children[i];
-    if (t._img !== tt.img) { t._img = tt.img; showImg(tt.img, t.querySelector("canvas").getContext("2d"), 96, 24); }
+    if (t._img !== tt.img) { t._img = tt.img; showImg(tt.img, t.querySelector("canvas").getContext("2d"), TILE.w, TILE.h); }
     t.querySelector(".tn").innerHTML = tt.su ? '<span class="tk">sugar</span>' : "no reward";
     t.classList.toggle("cur", i === trainTiles.length - 1); });
   const nSu = H.filter(c => c.st === "train" && c.su).length, nAll = H.filter(c => c.st === "train").length;
@@ -1067,12 +1168,14 @@ function updateSegs() {
 const cardEl = document.getElementById("card"), fadeEl = document.getElementById("fade");
 function updateCard(now) {
   let o = 0;
-  if (card) { const u = (now - card.at) / 1000; o = u < 0.3 ? u / 0.3 : u < LIVE.cardSec ? 1 : 1 - (u - LIVE.cardSec) / 0.5;
-    if (o <= 0 && u > LIVE.cardSec) card = null; }
+  if (card && !card.shown && now - card.at > 4000) { card.shown = true; card.from = now; }   // a stage with no frame yet (paused, done)
+  if (card) { const u = (now - card.at) / 1000, fin = card.shown ? (card.from - card.at) / 1000 + card.hold : Infinity;
+    o = u < 0.3 ? u / 0.3 : u < fin ? 1 : 1 - (u - fin) / CARD_FADE;
+    if (u > fin + CARD_FADE) card = null; }
   o = clamp(o);
   if (card) { const i = segIndex(card.st); cardEl.querySelector(".num").textContent = i >= 0 ? String(i + 1) : "";
     cardEl.querySelector(".t").textContent = card.text; }
-  cardEl.style.opacity = o; fadeEl.style.opacity = 0.85 * o;
+  CARD_O = o; cardEl.style.opacity = o; fadeEl.style.opacity = 0.85 * o;
 }
 const _txt = {};
 function setText(id, s, html) { s = String(s); if (_txt[id] !== s) { _txt[id] = s; const e = document.getElementById(id); if (html) e.innerHTML = s; else e.textContent = s; } }
@@ -1159,7 +1262,7 @@ function stageRuns() {  // [{st, a, b}] in tick order; consecutive test stages m
   for (const c of H) { const k = key(c.st), l = out[out.length - 1]; if (!l || l.k !== k) out.push({k, st: c.st, a: c.tick, b: c.tick}); else l.b = c.tick; }
   return out;
 }
-const GL = 36, GR = 128;   // graph margins: left axis, right direct labels
+const GL = 36; let GR = 128;   // graph margins: left axis, right direct labels (wider when a comparison is shown)
 function xMap(w) {
   const t0 = H.length ? H[0].tick : 0, t1 = Math.max(t0 + 60, H.length ? H[H.length - 1].tick : 0);
   return {t0, t1, X: t => GL + (w - GL - GR) * (t - t0) / Math.max(1, t1 - t0)};
@@ -1171,6 +1274,7 @@ function spread(items, lo, hi, gap) {   // de-collide label y positions inside [
   return items;
 }
 function drawGraphs() {
+  GR = SEL !== "none" && H.some(c => selValues(c)) ? 170 : 132;
   const runs = H.length ? stageRuns() : [];
   {
     const {g, w, h} = fitCanvas(g1), top = 20, bot = h - 22, {t0, t1, X} = xMap(w);
@@ -1208,22 +1312,30 @@ function drawGraphs() {
         for (let i = 0; i < H.length; i += stepN) { const c = H[i], sv = dashed ? selValues(c) : c.v, v = sv ? sv[j] : null;
           if (v == null) { started = false; continue; }
           if (!started) { g.moveTo(X(c.tick), Y(v)); started = true; } else g.lineTo(X(c.tick), Y(v)); }
-        const lc = H[H.length - 1]; if (lc && !dashed) { g.lineTo(X(lc.tick), Y(lc.v[j])); ends.push({n, y: Y(lc.v[j]), v: lc.v[j]}); }
+        const lc = H[H.length - 1]; if (lc && !dashed) { g.lineTo(X(lc.tick), Y(lc.v[j])); const cvl = anySel ? selValues(lc) : null;
+          ends.push({n, y: Y(lc.v[j]), v: lc.v[j], cv: cvl ? cvl[j] : null}); }
         g.stroke(); g.setLineDash([]);
       }
     });
-    // direct labels: near-zero lines share one grey label; the rest are spread apart with leader lines
-    const small = Math.max(0.03, 0.06 * vmax), lows = ends.filter(e => e.v < small), labs = ends.filter(e => e.v >= small);
+    // direct labels: lines near zero (for the fly brain and, when shown, the comparison) share one grey label;
+    // the rest are spread apart with leader lines. With a comparison: "apple 0.82" then a dashed tick and its value.
+    const small = Math.max(0.04, 0.08 * vmax), low = e => e.v < small && (e.cv == null || e.cv < small);
+    const lows = ends.filter(low), labs = ends.filter(e => !low(e));
     if (lows.length === 1) labs.push(lows[0]);
-    else if (lows.length > 1) labs.push({n: null, y: Y(Math.max(...lows.map(e => e.v))), v: Math.max(...lows.map(e => e.v)), k: lows.length, names: lows.map(e => e.n)});
-    spread(labs, top + 4, bot, 15);
-    g.font = FONT(12.5);
+    else if (lows.length > 1) { const mv = Math.max(...lows.map(e => Math.max(e.v, e.cv ?? 0))); labs.push({n: null, y: Y(mv), v: mv, k: lows.length}); }
+    const LF = 15; spread(labs, top + 6, bot - 2, LF + 4);
+    g.font = FONT(LF); g.textBaseline = "middle";
     for (const e of labs) {
-      const xe = w - GR, xl = xe + 14;
-      g.strokeStyle = e.n ? lineCol(e.n) : INK3; g.lineWidth = 0.8; g.beginPath(); g.moveTo(xe + 2, e.y); g.lineTo(xl - 3, e.ly); g.stroke();
-      g.fillStyle = e.n ? lineCol(e.n) : INK3;
-      g.fillText(e.n ? `${e.n} ${e.v.toFixed(2)}` : `${e.k} others ≤ ${e.v.toFixed(2)}`, xl, e.ly + 4);
+      const xe = w - GR, xl = xe + 12, col = e.n ? lineCol(e.n) : INK3;
+      g.strokeStyle = col; g.lineWidth = 0.8; g.beginPath(); g.moveTo(xe + 2, e.y); g.lineTo(xl - 3, e.ly); g.stroke();
+      g.fillStyle = col;
+      if (!e.n) { g.fillText(`${e.k} others ≤ ${e.v.toFixed(2)}`, xl, e.ly); continue; }
+      const t1 = `${e.n} ${e.v.toFixed(2)}`; g.fillText(t1, xl, e.ly);
+      if (e.cv != null) { const x2 = xl + g.measureText(t1).width + 6;
+        g.setLineDash([3, 2]); g.lineWidth = 1.2; g.beginPath(); g.moveTo(x2, e.ly); g.lineTo(x2 + 9, e.ly); g.stroke(); g.setLineDash([]);
+        g.fillText(e.cv.toFixed(2), x2 + 13, e.ly); }
     }
+    g.textBaseline = "alphabetic";
     const notes = []; if (anySel) notes.push("dashed: " + cmpName()); else if (hasRef) notes.push("dotted: 10% of the apple");
     setText("g1note", notes.join(", "));
   }
@@ -1284,9 +1396,70 @@ function updateSide() {
     rows += `<tr><td class="nm"><span class="dot" style="background:${lineCol(n)}"></span>${n}</td><td class="${cls}">${s}</td><td class="num">${v.toFixed(2)}</td>${sv ? `<td class="num cmpc">${sv[j].toFixed(2)}</td>` : ""}</tr>`;
   });
   if (learnEl && learnEl._h !== rows) { learnEl.innerHTML = rows; learnEl._h = rows; }
-  // tests: headline first
-  const showC = SEL !== "none";
-  let tr = `<tr><th></th><th>fly brain went to</th>${showC ? `<th>${cmpName()} went to</th>` : ""}</tr>`;
+  updateTests();
+  // quiet one-line status
+  const st = STATE.done ? "Run finished" : !connected ? "Reconnecting" : STATE.paused ? "Paused" : "Live";
+  setText("status", `${st}, run ${HELLO.run}, seed ${HELLO.seed}, tick ${cur.tick}` + (STATE.done || STATE.paused ? "" : `, ${STATE.tps ? STATE.tps + " ticks/s" : "full speed"}`));
+  setText("vlab", cur.cut ? "fly brain, self-reward loop cut" : "fly brain");
+  setText("bPause", STATE.paused ? "Resume" : "Pause");
+  const bc = $("bCut"); bc.classList.toggle("on", !!STATE.cut); bc.setAttribute("aria-pressed", STATE.cut ? "true" : "false");
+  bc.title = STATE.cut ? "The self-reward loop is cut. Click to restore it (x)" : "Cut the self-reward loop (x)";
+  const cs = document.getElementById("cmp"); if (document.activeElement !== cs && cs.value !== SEL) cs.value = SEL;
+  const sp = document.getElementById("speed"), tv = String(STATE.tps ?? 8);
+  if (document.activeElement !== sp) {
+    if (![...sp.options].some(o => o.value === tv)) { const o = document.createElement("option"); o.value = tv; o.textContent = tv + " ticks/s";
+      const after = [...sp.options].find(q => +q.value === 0 || +q.value > +tv); sp.insertBefore(o, after || null); }
+    sp.value = tv;
+  }
+}
+// test results: one line per learner for the main test, one line for the rest, a line only when a control went wrong
+const art = w => (/^[aeiou]/.test(w) ? "an " : "a ") + w;
+function grpAsk(x) { const a = Array.isArray(x) ? x : String(x).split("+"); return a.length === 1 ? a[0] : `${a[0]} with ${art(a[a.length - 1])}`; }
+function testResults() {
+  const res = {}; for (const m of MARKS) if (m.kind === "test_result") res[m.test] = m; return res;
+}
+function updateTests() {
+  const tests = HELLO.tests || [], res = testResults(), ctl = HELLO.control_tests || [], kinds = HELLO.control_kinds || {};
+  const started = STATE.done || (cur && cur.test) || Object.keys(res).length > 0;
+  const box = document.getElementById("testsBox");
+  if (box.classList.contains("on") !== !!started) { box.classList.toggle("on", !!started); dirtyG = true; }
+  if (!started) return;
+  const showC = SEL !== "none", cn = cmpName();
+  const went = (first, t) => first == null ? "reached neither, time ran out" : "went to the " + grpName(first === "target" ? t[1] : t[2]);
+  const cmpFirst = r => r && r.cmp && "first" in r.cmp ? {f: r.cmp.first} : null;
+  let html = "";
+  const hl = tests.find(t => t[0] === HEADLINE);
+  if (hl) {
+    const g2 = grpAsk(hl[2]), r = res[hl[0]], q = `Main test, ${grpAsk(hl[1])} or ${art(g2)}: `;
+    const flyS = r ? "fly brain " + went(r.first, hl) : cur && cur.test === hl[0] ? "fly brain is walking" : "not run yet";
+    html += `<div class="ln">${q}${flyS}</div>`;
+    if (showC && r) { const c = cmpFirst(r); if (c) html += `<div class="ln">${cn.replace(/^./, x => x.toUpperCase())} ${went(c.f, hl)}</div>`; }
+  }
+  const others = tests.filter(t => t[0] !== HEADLINE && !ctl.includes(t[0]));
+  const done = others.filter(t => res[t[0]]);
+  if (others.length) {
+    const nFly = done.filter(t => res[t[0]].first === "target").length;
+    let s = `Other tests: fly brain ${nFly} of ${done.length}`;
+    if (showC) { const dc = done.filter(t => cmpFirst(res[t[0]])); if (dc.length) s += `, ${cn} ${dc.filter(t => cmpFirst(res[t[0]]).f === "target").length} of ${dc.length}`; }
+    if (done.length < others.length) s += `, ${others.length - done.length} still to run`;
+    html += `<div class="ln mut">${s}</div>`;
+  }
+  // controls: say something only when one failed (negative: walked to the thing it should ignore; positive: did not reach its food)
+  const bad = [];
+  for (const t of tests.filter(t => ctl.includes(t[0]))) {
+    const r = res[t[0]]; if (!r) continue;
+    const kind = kinds[t[0]] || "control";
+    const check = (first, who) => {
+      if (kind === "negative" && first === "target") bad.push(`${who} walked to the ${grpName(t[1])}, which it should ignore`);
+      else if (kind === "positive" && first !== "target") bad.push(`${who} did not reach the ${grpName(t[1])}, which it was trained on`);
+    };
+    check(r.first, "Fly brain");
+    if (showC) { const c = cmpFirst(r); if (c) check(c.f, cn.replace(/^./, x => x.toUpperCase())); }
+  }
+  if (bad.length) html += `<div class="ln warn">Control: ${bad.join("; ")}.</div>`;
+  setText("testsSum", html, true);
+  // full per-test detail (behind "details"): headline first
+  let tr = `<tr><th></th><th>fly brain went to</th>${showC ? `<th>${cn} went to</th>` : ""}</tr>`;
   for (const t of testOrder()) {
     const r = MARKS.find(m => m.kind === "test_result" && m.test === t[0]);
     let s = "";
@@ -1295,14 +1468,6 @@ function updateSide() {
     tr += `<tr class="${t[0] === HEADLINE ? "head" : ""}"><td class="nm">${grpName(t[1])} or ${grpName(t[2])}${(HELLO.control_tests || []).includes(t[0]) ? ' <span class="ctl">control</span>' : ""}</td><td class="rs">${s}</td>${showC ? `<td class="rs cmpc">${cmpVerdict(t)}</td>` : ""}</tr>`;
   }
   if (testsEl._h !== tr) { testsEl.innerHTML = tr; testsEl._h = tr; }
-  // quiet one-line status
-  const st = STATE.done ? "Run finished" : !connected ? "Reconnecting" : STATE.paused ? "Paused" : "Live";
-  setText("status", `${st}, run ${HELLO.run}, seed ${HELLO.seed}, tick ${cur.tick}` + (STATE.done || STATE.paused ? "" : `, ${STATE.tps ? STATE.tps + " ticks/s" : "full speed"}`));
-  setText("vlab", cur.cut ? "fly brain, self-reward loop cut" : "fly brain");
-  setText("bPause", STATE.paused ? "Resume" : "Pause");
-  setText("bCut", STATE.cut ? "Restore the self-reward loop" : "Cut the self-reward loop");
-  const cs = document.getElementById("cmp"); if (document.activeElement !== cs && cs.value !== SEL) cs.value = SEL;
-  const sp = document.getElementById("speed"); if (document.activeElement !== sp) sp.value = String(STATE.tps ?? 8);
 }
 function setStatic() {
   const w = HELLO.wiring || {};
@@ -1349,11 +1514,12 @@ let lastNow = performance.now(), gFrame = 0;
 function loop(now) {
   const dt = Math.min(0.1, (now - lastNow) / 1000); lastNow = now;
   if (HELLO) try {
+    drain(now);
     const labels = WORLD.frame(now, dt);
     renderer.setScissorTest(false); renderer.setViewport(0, 0, renderer.domElement.width, renderer.domElement.height);
     renderer.render(WORLD.scene, WORLD.camera);
     drawLabels(labels);
-    if (pendingImg) { showImg(pendingImg, camCtx, 96, 24); pendingImg = null; }
+    if (pendingImg) { showImg(pendingImg.img, camCtx, camCv.width, camCv.height, PHOTO ? camParts(pendingImg) : null); pendingImg = null; }
     updateMontage(); updateCard(now); updateSegs(); updateCaption();
     if (dirtySide) { dirtySide = false; updateSide(); }
     if (dirtyG && (gFrame++ % 2 === 0)) { dirtyG = false; drawGraphs(); }
@@ -1361,10 +1527,11 @@ function loop(now) {
   requestAnimationFrame(loop);
 }
 addEventListener("resize", fitStage);
+new ResizeObserver(() => { dirtyG = true; }).observe(g1);
 fitStage();
 connect(SERVER);
 requestAnimationFrame(loop);
-window.__live = {ingest, control, get state() { return {STATE, cur, H: H.length, MARKS: MARKS.length, EAT, dog: WORLD.dog.root.position.toArray().concat([WORLD.dog.body.rotation.z])}; }};
+window.__live = {ingest, control, get state() { return {STATE, cur, H: H.length, MARKS: MARKS.length, EAT, queue: QUEUE.length, card: card && {st: card.st, shown: card.shown}, dog: WORLD.dog.root.position.toArray().concat([WORLD.dog.body.rotation.z])}; }};
 </script>
 </body>
 </html>
