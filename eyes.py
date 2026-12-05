@@ -11,7 +11,7 @@ class name of a crop is shown as a cosmetic label only. All learning happens in 
 Fixed mapping embedding -> PN (`Eyes.to_pn`), no learned layer:
     u = (z - ref) / std        ref = empty-scene embedding (key b) or the fixed calibration mean; std fixed
     y = R u                    R: fixed random +-1 sparse projection, 685 x 576, seed 0
-    x = top-k(relu(y))         keep the 25% most active PNs (like odours activating a subset of glomeruli)
+    x = top-k(relu(y))         keep the 5% most active PNs (34 of 685; like an odour driving a few glomeruli)
 Pooled CNN features of different objects share a big common component; subtracting a reference and
 standardising removes it, so the KC codes of an orange and a muffin overlap little while two views of an
 orange still share many Kenyon cells (numbers: eyes_selftest / the report).
@@ -93,7 +93,7 @@ def _export(backbone: str, path: Path):
 class Eyes:
     """embed(list of RGB uint8 crops) -> (n, d) pooled features. Frozen ImageNet backbone, batched."""
 
-    def __init__(self, backbone="mobilenet_v3_small", size=112, device="cpu", threads=1, P=685, top_frac=0.25,
+    def __init__(self, backbone="mobilenet_v3_small", size=160, device="cpu", threads=1, P=685, top_frac=0.05,
                  seed=0):
         self.backbone, self.size, self.device = backbone, int(size), device
         path = CACHE / f"{backbone}.onnx"
@@ -217,7 +217,7 @@ def _fill_holes(m):
 
 def masked_crop(crop, m, grey=124, feather=5):
     """object pixels kept, background set to neutral grey (soft edge) so the CNN describes the OBJECT"""
-    a = cv2.GaussianBlur(m.astype(np.float32), (2 * feather + 1, 2 * feather + 1), 0)[..., None]
+    a = cv2.blur(m.astype(np.float32), (2 * feather + 1, 2 * feather + 1))[..., None]
     return (crop * a + grey * (1 - a)).astype(np.uint8)
 
 
@@ -292,7 +292,9 @@ class Proposer:
             crop, cb = _box_crop(frame_rgb, box, self.pad)
             x0, y0, bw, bh = cb
             # object mask at crop resolution
-            mm = cv2.resize(cm.astype(np.uint8), (W, H), interpolation=cv2.INTER_LINEAR)[y0:y0 + bh, x0:x0 + bw] > 0
+            rx0, ry0 = int(x0 / sx), int(y0 / sy)
+            rx1, ry1 = max(rx0 + 1, int(np.ceil((x0 + bw) / sx))), max(ry0 + 1, int(np.ceil((y0 + bh) / sy)))
+            mm = cv2.resize(cm[ry0:ry1, rx0:rx1].astype(np.uint8), (bw, bh), interpolation=cv2.INTER_NEAREST) > 0
             cs, _ = cv2.findContours(cm.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             cont = [(c.astype(np.float32) * [sx, sy]).astype(np.int32) for c in cs]
             out.append({"box": box, "crop": masked_crop(crop, mm) if self.mask_crops else crop, "crop_raw": crop,

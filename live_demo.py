@@ -174,9 +174,11 @@ class EyesFront:
         self.bg_thirds = self.eyes.standardise(self.eyes.embed([p["crop"] for p in props]))
 
     def describe(self, crops_rgb):
-        """list of RGB crops -> (X (n, P) brain inputs, cosmetic labels)"""
+        """list of RGB crops -> (X (n, P) brain inputs, cosmetic labels, standardised embeddings)"""
         Z = self.eyes.embed(crops_rgb)
-        return self.eyes.to_pn(Z) if len(Z) else np.zeros((0, self.P)), self.eyes.labels() if len(Z) else []
+        if not len(Z):
+            return np.zeros((0, self.P)), [], np.zeros((0, self.eyes.d))
+        return self.eyes.to_pn(Z), self.eyes.labels(), self.eyes.standardise(Z)
 
     def __call__(self, frame_bgr):
         t0 = time.perf_counter()
@@ -198,10 +200,10 @@ class EyesFront:
                     empty.append(i)
                     continue
             bx, by, bw, bh = p["box"]
-            th = lambda im: cv2.cvtColor(cv2.resize(im, (96, 96), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR)
+            th = lambda im: cv2.cvtColor(cv2.resize(im, (96, 96), interpolation=cv2.INTER_LINEAR), cv2.COLOR_RGB2BGR)
             blobs.append({"box": (int(bx * sx), int(by * sy), max(1, int(bw * sx)), max(1, int(bh * sy))),
                           "area": int(p["area_frac"] * tot), "cx": float(p["cxn"] * SIZE[0]),
-                          "feat": x, "label": lab, "thumb": th(p["crop_raw"]), "seen": th(p["crop"]),
+                          "feat": x, "emb": self.eyes.standardise(z)[0], "label": lab, "thumb": th(p["crop_raw"]), "seen": th(p["crop"]),
                           "third": p.get("third"), "contour": p.get("contour")})
         feats, fills = [np.zeros(self.P) for _ in range(3)], [0.0, 0.0, 0.0]
         tarea = SIZE[0] * SIZE[1] / 3
@@ -482,12 +484,15 @@ class Demo:
             return self.slot_bgr(k)
         return (200, 200, 200) if self.front else hue_bgr(b["feat"])
 
-    def match(self, feat):
+    def match(self, feat, emb=None):
+        """remembered object most similar to this view (pretrained eyes: cosine of the standardised CNN
+        embeddings, which is steadier across frames than the sparse PN pattern; colour eyes: hue histograms)"""
         if np.sum(feat) <= 0:
             return None
         best, bs = None, self.match_thr
         for k, f in self.slots.items():
-            c = cos(feat, f)
+            e = self.slot_meta.get(k, {}).get("emb")
+            c = cos(emb, e) if emb is not None and e is not None else cos(feat, f)
             if c > bs:
                 best, bs = k, c
         return best
@@ -502,7 +507,7 @@ class Demo:
         self.annot = []
         bv = self.read.values([b["feat"] for b in blobs])
         for b, v in zip(blobs, bv):
-            self.annot.append((b, self.match(b["feat"]), float(v)))
+            self.annot.append((b, self.match(b["feat"], b.get("emb")), float(v)))
         if self.auto:
             self._auto_remember(blobs)
             if learn and not self.test_mode and self.frame_i % self.every == 0:
@@ -525,24 +530,28 @@ class Demo:
 
     def _auto_remember(self, blobs):
         """A blob matching no remembered object that stays put ~1 s becomes a new remembered object."""
-        unmatched = [b for b in blobs if self.match(b["feat"]) is None]
+        unmatched = [b for b in blobs if self.match(b["feat"], b.get("emb")) is None]
         keep = []
+        sim = lambda c, b: cos(c["emb"], b["emb"]) if b.get("emb") is not None else cos(c["feat"], b["feat"])
         for b in unmatched:
-            c = next((c for c in self.cands if cos(c["feat"], b["feat"]) > self.match_thr
+            c = next((c for c in self.cands if sim(c, b) > self.match_thr
                       and not any(c is k for k in keep)), None)
             if c is None:
-                c = {"feat": b["feat"].copy(), "t0": self.t, "last": self.t, "thumb": b.get("thumb"),
-                     "label": b.get("label")}
+                c = {"feat": b["feat"].copy(), "emb": b.get("emb"), "t0": self.t, "last": self.t,
+                     "thumb": b.get("thumb"), "label": b.get("label")}
             else:
-                c["feat"] = 0.8 * c["feat"] + 0.2 * b["feat"]
+                if b.get("emb") is not None:  # pretrained: keep a real view as the brain input, average the match key
+                    c["feat"], c["emb"] = b["feat"].copy(), 0.8 * c["emb"] + 0.2 * b["emb"]
+                else:
+                    c["feat"] = 0.8 * c["feat"] + 0.2 * b["feat"]
                 c["last"] = self.t
             keep.append(c)
         # tolerate flicker: keep unseen candidates for 0.6 s
         self.cands = keep + [c for c in self.cands if not any(c is k for k in keep) and self.t - c["last"] < 0.6]
         for c in list(self.cands):
-            if self.t - c["t0"] >= 1.0 and len(self.slots) < self.max_slots and self.match(c["feat"]) is None:
+            if self.t - c["t0"] >= 1.0 and len(self.slots) < self.max_slots and self.match(c["feat"], c.get("emb")) is None:
                 k = next(i for i in range(1, 100) if i not in self.slots)
-                self.remember(k, c["feat"], auto=True, thumb=c.get("thumb"), label=c.get("label"))
+                self.remember(k, c["feat"], auto=True, thumb=c.get("thumb"), label=c.get("label"), emb=c.get("emb"))
                 self.cands = [k for k in self.cands if k is not c]
 
     # ---- reward training from example photos (--teach DIR [--teach-neg DIR])
@@ -572,8 +581,9 @@ class Demo:
     def describe_photo(self, img_bgr, n_aug=4, rng=None):
         """-> (X (n, n_features), thumbs) for the crops of one photo, through the SAME eyes as the camera"""
         crops = self.teach_crops(img_bgr, n_aug, rng)
+        E = None
         if self.front:
-            X, _ = self.front.describe(crops)
+            X, _, E = self.front.describe(crops)
         else:  # colour eyes: largest saturated blob of each crop
             X = []
             for c in crops:
@@ -581,7 +591,7 @@ class Demo:
                 X.append(max(ex["blobs"], key=lambda b: b["area"])["feat"] if ex["blobs"] else np.zeros(N_BINS))
             X = np.array(X)
         thumbs = [cv2.cvtColor(cv2.resize(c, (96, 96), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR) for c in crops]
-        return X, thumbs
+        return X, thumbs, E
 
     def teach(self, pos_paths, neg_paths=(), epochs=3, n_aug=4, name=None):
         """Reward training before the camera loop: every crop of every positive photo is shown to the brain
@@ -595,10 +605,11 @@ class Demo:
             self.say("teach: no readable photos")
             return None
         self.teach_args = (pos_paths, neg_paths, epochs, n_aug, name)
-        Xp, Xn, thumb = [], [], None
+        Xp, Xn, Ep, thumb = [], [], [], None
         for _, im in pos:
-            X, th = self.describe_photo(im, n_aug, rng)
+            X, th, E = self.describe_photo(im, n_aug, rng)
             Xp += list(X)
+            Ep += list(E) if E is not None else [None] * len(X)
             thumb = thumb if thumb is not None else th[0]
         for _, im in neg:
             Xn += list(self.describe_photo(im, n_aug, rng)[0])
@@ -619,7 +630,8 @@ class Demo:
         j = int(np.argsort(vp)[len(vp) // 2])
         k = next((i for i, m in self.slot_meta.items() if (m.get("label") or "").startswith("taught:")), None) \
             or next(i for i in range(1, 100) if i not in self.slots)
-        self.remember(k, Xp[j], thumb=thumb, label=f"taught:{name}")
+        self.remember(k, Xp[j], thumb=thumb, label=f"taught:{name}",
+                      emb=np.mean([e for e in Ep if e is not None], 0) if Ep[0] is not None else None)
         self.teach_info = {"name": name, "photos": len(pos), "neg_photos": len(neg),
                            "examples": int(sum(s > 0 for _, s in ex)) * epochs, "neg_examples": int(sum(s == 0 for _, s in ex)) * epochs,
                            "value": float(np.mean(vp)), "neg_value": float(np.mean(vn)) if len(vn) else None, "ms": ms}
@@ -651,12 +663,12 @@ class Demo:
         self.refresh_slots()
         self.say(f"trial {self.trials} ended")
 
-    def remember(self, slot, x, auto=False, thumb=None, label=None):
+    def remember(self, slot, x, auto=False, thumb=None, label=None, emb=None):
         if x.sum() == 0:
             self.say(f"slot {slot}: nothing there")
             return
         self.slots[slot] = x.copy()
-        self.slot_meta[slot] = {"thumb": thumb, "label": label}
+        self.slot_meta[slot] = {"thumb": thumb, "label": label, "emb": emb}
         self.slot_val[slot] = self.read.value(x)
         self.hist.pop(slot, None)
         self.say(f"{'auto-' if auto else ''}remembered {self.slot_name(slot)}")
@@ -665,7 +677,7 @@ class Demo:
         """digit key: blob nearest the centre (blobs mode) or the centre third"""
         if self.views == "blobs" and ex["blobs"]:
             b = min(ex["blobs"], key=lambda b: abs(b["cx"] - SIZE[0] / 2))
-            self.remember(slot, b["feat"], thumb=b.get("thumb"), label=b.get("label"))
+            self.remember(slot, b["feat"], thumb=b.get("thumb"), label=b.get("label"), emb=b.get("emb"))
         else:
             self.remember(slot, ex["feats"][1])
 
@@ -958,6 +970,8 @@ def run_headless(a, demo, src):
             flags = flags.split(":") if flags else []
             n, sugar, test = int(n or 1), "s" in flags, "test" in flags
             src.show(stem)
+            if demo.front:  # an instant scene change: no temporal mask smoothing across it
+                demo.front.prop._prev = None
             l0, cnt = demo.learned, {}
             if test:
                 for _ in range(n):
@@ -978,6 +992,8 @@ def run_headless(a, demo, src):
             continue
         if key == "show":
             src.show(arg)
+            if demo.front:
+                demo.front.prop._prev = None
             continue
         if key in ("look", "s", "sugar") and arg:
             src.show(arg)
@@ -1005,10 +1021,12 @@ def run_headless(a, demo, src):
         elif key == "x":
             demo.clear_slots()
         elif key == "probe":  # value of whatever blobs image NAME shows, no learning
+            if demo.front:
+                demo.front.prop._prev = None  # a still photo: no temporal smoothing with the previous scene
             ex = demo.extract(cv2.imread(str(src.names[arg])))
             demo.refresh_slots()
             print(f"  probe:{arg:<10} " + (" ".join(
-                f"[{blob_name(b)} area {b['area']} -> {demo.slot_name(demo.match(b['feat'])) if demo.match(b['feat']) else 'unmatched'}"
+                f"[{blob_name(b)} area {b['area']} -> {demo.slot_name(demo.match(b['feat'], b.get('emb'))) if demo.match(b['feat'], b.get('emb')) else 'unmatched'}"
                 f" v={demo.read.value(b['feat']):+.4f}]" for b in ex["blobs"]) or "no blobs"))
         elif key == "t":
             ex = demo.extract(src.read())
@@ -1047,7 +1065,7 @@ def main():
     a_.add_argument("--k-blobs", type=int, default=4, help="max separate blobs per frame (default 4)")
     a_.add_argument("--max-blob-frac", type=float, default=0.5, help="blobs bigger than this frame share = background")
     a_.add_argument("--match-thr", type=float, default=None,
-                    help="cosine similarity to call a blob a remembered object (default 0.8 colour, 0.5 pretrained)")
+                    help="cosine similarity to call a blob a remembered object (default 0.8 colour hue, 0.6 pretrained embedding)")
     a_.add_argument("--sugar-secs", type=float, default=0.5, help="length of one sugar press")
     a_.add_argument("--jitter", type=int, default=0, help="--images: random shift in px per frame (testing)")
     o_ = ap.add_argument_group("output")
@@ -1103,7 +1121,7 @@ def main():
                   "(needs onnxruntime + torch/torchvision once)\n" + "!" * 70)
             if eyes_mode == "pretrained":
                 raise SystemExit(1)
-    match_thr = a.match_thr if a.match_thr is not None else (0.5 if front else 0.8)
+    match_thr = a.match_thr if a.match_thr is not None else (0.6 if front else 0.8)
     demo = Demo(wiring, params, robot, seed=a.seed, n_look=a.n_look, auto=not a.manual, every=a.every,
                 views=a.views, match_thr=match_thr, sugar_secs=a.sugar_secs, front=front)
     if a.teach:
