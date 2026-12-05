@@ -22,12 +22,18 @@ import numpy as np
 import sim_arena
 from self_reward import SelfRewardBrain, control, synthetic_wiring
 
-GAMMA = 0.7          # same discount as the fly model (beta)
+GAMMA = 0.7          # TD discount. Not the fly's beta: the synthetic wiring has beta 0.7 but the real
+                     # (FlyWire) wiring uses beta 1.5 (about half the value kept per hop). Kept at 0.7 (not swept).
 MIN_DIV = 0.01      # divisor clip for the calibration (raw prediction units, reward = 1.0)
 SWEEP_SEEDS = list(range(100, 110))  # disjoint from reporting seeds 0..N-1 (N<=100)
 
 # chosen by the sweep below (see `sweep()`); re-run `--sweep` to regenerate
-CHOSEN_LR = {"LinearTD": 0.1, "LinearTDCount": 0.5, "MLPTD": 0.0001, "MLPSupervised": 0.02}
+# swept on the OLD flashcard arena task (sim_arena.run_protocol); baselines.py's own CLI uses these
+FLASHCARD_LR = {"LinearTD": 0.1, "LinearTDCount": 0.5, "MLPTD": 0.0001, "MLPSupervised": 0.02}
+# used by demo_live.NetLearner (the walk story). Picked by walk_baselines.py --real --lr-check (3 values each,
+# seeds 100-103, disjoint from the reported seeds): LinearTD 0.03/0.1/0.3 -> mean score 3.0/3.0/3.25;
+# MLPTD 1e-4/1e-3/1e-2 -> 3.25/3.25/3.0 (tie broken by headline 4/4 vs 3/4 and lower seed variance -> 1e-3).
+CHOSEN_LR = {**FLASHCARD_LR, "LinearTD": 0.3, "MLPTD": 0.001}
 SWEEP_GRID = {
     "LinearTD": [0.01, 0.03, 0.1, 0.2, 0.3, 0.5, 1.0],
     "LinearTDCount": [0.01, 0.03, 0.1, 0.2, 0.3, 0.5, 1.0],
@@ -93,7 +99,8 @@ class MLPTD:
         g = np.random.default_rng(10_000 + seed)
         self.W1 = g.normal(0, np.sqrt(2.0 / n_bins), (hidden, n_bins))
         self.b1 = np.zeros(hidden)
-        self.w2 = g.normal(0, np.sqrt(1.0 / hidden), hidden) * 0.1
+        self.w2 = np.zeros(hidden)   # zero output layer: an untrained input reads exactly 0, so the value
+                                     # calibration never scales random-init outputs into fake values
         self.b2 = np.zeros(1)
         self.lr, self.gamma = lr, gamma
         self.prev = None
@@ -307,7 +314,7 @@ def sweep(fly_post, seeds=SWEEP_SEEDS, hidden=None, verbose=True):
 def compare(wiring, seeds=20, lrs=None, hidden=None, fly_post=None):
     """Return table rows (list of dicts), one per learner. Baselines are calibrated to the fly's
     measured post-teach apple value (fly_post; measured on these seeds if not given)."""
-    lrs = lrs or CHOSEN_LR
+    lrs = lrs or FLASHCARD_LR
     hidden = hidden or match_hidden(fly_params(wiring))
     ss = range(seeds)
     rows = []
@@ -362,7 +369,7 @@ if __name__ == "__main__":
     probe = MLPTD(sim_arena.N_BINS, 0, hidden=H)
     print(f"wiring: {wiring.source}; fly learnable synapses = {fp}; MLP hidden={H} -> "
           f"{n_params(probe)} params; LinearTD params = {sim_arena.N_BINS}; gamma={GAMMA}")
-    lrs = CHOSEN_LR
+    lrs = FLASHCARD_LR
     if a.sweep:
         post = measure_fly_post(wiring, SWEEP_SEEDS)
         print(f"calibration target (fly post-teach apple, sweep seeds) = {post:.3f}")
