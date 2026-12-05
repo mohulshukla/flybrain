@@ -569,7 +569,7 @@ TEMPLATE_LIVE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Self-rewarding fly brain, live</title>
+<title>Self-rewarding fly brain</title>
 <style>
 /*__CSS__*/
 /* live page additions */
@@ -580,12 +580,12 @@ TEMPLATE_LIVE = r"""<!DOCTYPE html>
 #wait a { color:var(--ink); }
 #montage .grid { grid-template-columns:repeat(4, auto); gap:10px 18px; }
 .tile .tn { width:auto; font-size:13px; }
-#right { display:flex; flex-direction:column; align-items:flex-end; gap:6px; }
+#right { display:flex; flex-direction:row; align-items:center; gap:28px; }
 #cmpnote { font-size:13px; color:var(--ink3); margin-left:10px; }
 #side .ctrs { padding-bottom:6px; }
 #side .ctr .n { font-size:34px; }
-#side .gh { font-size:17px; margin:12px 0 4px; }
-#g1 { height:250px; } #g2 { height:78px; }
+#side .gh { font-size:17px; margin:24px 0 6px; }
+#g1 { height:470px; } #g2 { height:92px; }
 table.tb { width:100%; border-collapse:collapse; font-size:14.5px; table-layout:auto; }
 .tb th { font-weight:400; font-size:12.5px; color:var(--ink3); text-align:left; padding:0 0 3px; border-bottom:1px solid var(--rule); white-space:nowrap; }
 .tb td { height:21px; padding:0 8px 0 0; border-bottom:1px solid var(--paper2); white-space:nowrap; }
@@ -599,6 +599,8 @@ table.tb { width:100%; border-collapse:collapse; font-size:14.5px; table-layout:
 .tb tr.head td { height:27px; font-size:15.5px; font-weight:600; }
 #fn { font-size:12px; line-height:1.35; margin-top:auto; padding-top:6px; }
 #foot select, #foot button { font-size:13px; }
+#card .txt { font-size:40px; max-width:1100px; text-align:center; line-height:1.2; }
+#act { font-size:18px; color:var(--ink2); margin-left:16px; }
 #foot .sp { flex:1; }
 #foot.pin { opacity:1; }
 .view.placing { cursor:crosshair; pointer-events:auto; }
@@ -607,11 +609,8 @@ table.tb { width:100%; border-collapse:collapse; font-size:14.5px; table-layout:
 <body>
 <div id="stage">
   <div id="top">
-    <div>
-      <div class="title">Self-rewarding fly brain, live</div>
-      <div class="sub" id="subtitle">Waiting for the simulation</div>
-    </div>
-    <div id="right"><div id="pick"><label>Compare with <select id="cmp"><option value="none">nothing</option><option value="cut">loop-cut copy</option><option value="mlp">small neural network (restarts the run)</option><option value="lineartd">linear TD (restarts the run)</option></select></label><span id="cmpnote"></span></div><div id="status"></div></div>
+    <div class="ttl"><span class="title">Self-rewarding fly brain</span><span class="sub" id="subtitle"></span></div>
+    <div id="right"><div id="status"></div><div id="pick"><label>Compare with <select id="cmp"><option value="none">nothing</option><option value="cut">loop-cut copy</option><option value="mlp">small neural network (restarts the run)</option><option value="lineartd">linear TD (restarts the run)</option></select></label><span id="cmpnote"></span></div></div>
   </div>
   <div id="world">
     <canvas id="gl"></canvas>
@@ -625,23 +624,20 @@ table.tb { width:100%; border-collapse:collapse; font-size:14.5px; table-layout:
   </div>
   <div id="capbox">
     <div id="segs"></div>
-    <div id="cap"></div>
+    <div id="cap"><span id="capt"></span><span id="act"></span></div>
     <div id="capsub"></div>
   </div>
   <div id="side">
     <div class="ctrs">
-      <div class="ctr us"><div class="n" id="nUs">0</div><div class="l">rewards from us</div><div class="l2" id="nUs2"></div></div>
-      <div class="ctr self"><div class="n" id="nSelf">0</div><div class="l">times it rewarded itself</div><div class="l2" id="nSelf2"></div></div>
+      <div class="ctr us"><div class="n" id="nUs">0</div><div class="l">rewards from us</div></div>
+      <div class="ctr self"><div class="n" id="nSelf">0</div><div class="l">times it rewarded itself</div></div>
     </div>
     <div class="gh">How much it values each object <span id="g1note"></span></div>
     <canvas class="g" id="g1"></canvas>
-    <div class="gh">Reward signal (dopamine) <span id="g2note"></span></div>
+    <div class="gh">Reward signal (dopamine)</div>
     <canvas class="g" id="g2"></canvas>
-    <div class="gh">What it has worked out so far</div>
-    <table class="tb" id="learn"></table>
     <div class="gh">Tests in the patio, learning off</div>
     <table class="tb" id="tests"></table>
-    <div id="fn"></div>
   </div>
   <div id="foot">
     <button id="bPause">Pause</button>
@@ -722,6 +718,7 @@ function resetAll(h) {
   document.getElementById("wait").style.display = "none";
 }
 function addCompact(c) {
+  if (H.length && c.tick != null && c.tick <= H[H.length - 1].tick) return;   // never count a tick twice (reconnects, repeats)
   if (c.cvm === undefined) c.cvm = cvMap(c.cv);
   H.push(c);
   if (c.di > maxDi) maxDi = c.di;
@@ -796,7 +793,7 @@ function control(cmd) {
 
 // ============================================================ 3D
 const stageEl = document.getElementById("stage"), worldEl = document.getElementById("world"), viewsEl = document.getElementById("views");
-const WW = 1250, WH = 820;
+const WW = 1250, WH = 860;
 let SCALE = 1;
 const renderer = new THREE.WebGLRenderer({canvas: document.getElementById("gl"), antialias: true, powerPreference: "high-performance"});
 renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -814,24 +811,37 @@ let flash = null, pendingImg = null, MONT_DIRTY = false;
 // ---- eating (cosmetic, 3D only; the streamed pose is untouched): climb/lean into a container or dip to the floor,
 // the fruit vanishes at the bite, then one backflip. Uses the stream's act/ate/from when present, else infers the
 // fruit (it disappears from obx on the eating tick) and its container (obx inside-name).
-const EAT_T = {climb: 1.5, dip: 0.6, flip: 0.6};
+const EAT_T = {climb: 1.5, dip: 0.6, flip: 0.6, catchUp: 0.45};   // seconds at <= 8 ticks/s; shortened at higher tick rates
+let CATCH = null;
+const eatScale = () => clamp(interval / 125, 0.55, 1);
 const FRUITS = ["apple", "orange", "plum"];
 let EAT = null;
 let CMP_PATH = null;   // the comparison learner's own walk in the last test (from the test_result mark), shown for a few seconds
 const CMP_PATH_SEC = 6;
 const eIO = x => { x = clamp(x); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
 function noteEat(f, pf, now) {
-  if (EAT && (now - EAT.at) / 1000 < EAT.dur) return;            // one at a time: an eat during a climb or flip is not re-animated
+  // driven by the stream's real climb ticks (act "climb", from) and eat ticks (ate / eaten); inferred when those fields are absent
+  const ateNow = !!(f.ate || f.eaten);
+  const cd0 = E => (E.climb ? EAT_T.climb : EAT_T.dip) * E.k;
+  if (EAT && (now - EAT.at) / 1000 < EAT.dur) {      // already animating: an eat during the climb becomes its bite; nothing restarts
+    if (ateNow && !EAT.ate) { EAT.ate = true; if (f.eaten) EAT.name = f.eaten; EAT.dur = cd0(EAT) + EAT_T.flip * EAT.k;
+      if (f.su || f.di > 0) flash = {col: US, k: 1, at: Math.max(now, EAT.at + 550 * cd0(EAT))}; }
+    return;
+  }
   const before = (pf && pf.obx) || [], after = f.obx || [];
   let name = f.eaten || (typeof f.ate === "string" ? f.ate : null);
-  if (!name) { const gone = before.find(o => FRUITS.includes(o[0]) && !after.some(q => q[0] === o[0])); if (gone) name = gone[0]; }
+  if (!name && f.from) { const inn = before.concat(after).find(o => o[4] === f.from && FRUITS.includes(o[0])); if (inn) name = inn[0]; }
+  if (!name && ateNow) { const gone = before.find(o => FRUITS.includes(o[0]) && !after.some(q => q[0] === o[0])); if (gone) name = gone[0]; }
   if (!name && f.dog) { let bd = 0.4; for (const o of before.concat(after)) if (FRUITS.includes(o[0])) { const dd = Math.hypot(o[1] - f.dog[0], o[2] - f.dog[1]); if (dd < bd) { bd = dd; name = o[0]; } } }
   const o = before.find(q => q[0] === name) || after.find(q => q[0] === name);
-  if (!o) return;
-  const cont = f.from || o[4] || null, cz = cont ? (LIFT[cont] || 0.02) + ((before.find(q => q[0] === cont) || [])[4] ? 0.008 : 0) : 0;
-  const climb = f.act ? f.act === "climb" : !!cont;
-  EAT = {at: now, name, cont, climb, p: {x: o[1], y: o[2], z: cz}, dur: (climb ? EAT_T.climb : EAT_T.dip) + EAT_T.flip};
-  if (f.su || f.di > 0) flash = {col: US, k: 1, at: now + 550 * (climb ? EAT_T.climb : EAT_T.dip)};   // the sugar tick lands with the bite
+  const contName = f.from || (o && o[4]) || null, co = before.concat(after).find(q => q[0] === contName);
+  if (!o && !co) return;
+  const px = o ? o[1] : co[1], py = o ? o[2] : co[2];
+  const cz = contName ? (LIFT[contName] || 0.02) + (co && co[4] ? 0.008 : 0) : 0;
+  const climb = f.act ? f.act === "climb" : !!contName;
+  EAT = {at: now, name, cont: contName, climb, ate: ateNow, p: {x: px, y: py, z: cz}, k: eatScale()};
+  EAT.dur = cd0(EAT) + (ateNow ? EAT_T.flip * EAT.k : 0);
+  if (ateNow && (f.su || f.di > 0)) flash = {col: US, k: 1, at: now + 550 * cd0(EAT)};   // the sugar tick lands with the bite
 }
 
 // container lift: where something sitting inside / on it rests
@@ -891,6 +901,12 @@ class LiveWorld {
       if (prev && prev.dog) { let dh = h - prev.dog[2]; dh = Math.atan2(Math.sin(dh), Math.cos(dh));
         x = lerp(prev.dog[0], x, a); y = lerp(prev.dog[1], y, a); h = prev.dog[2] + dh * a; }
     }
+    if (EAT) { if (!EAT.pose) EAT.pose = [x, y, h]; [x, y, h] = EAT.pose; }        // stand still for the bite and the flip
+    else if (CATCH) {                                                                  // then catch up with the stream smoothly
+      const q = eIO((now - CATCH.at) / 1000 / EAT_T.catchUp);
+      if (q >= 1) CATCH = null;
+      else { const [fx, fy, fh] = CATCH.from, dh = Math.atan2(Math.sin(h - fh), Math.cos(h - fh)); x = lerp(fx, x, q); y = lerp(fy, y, q); h = fh + dh * q; }
+    }
     dg.root.visible = !!cur.dog && cur.k !== "look";
     dg.root.position.set(x, 0, -y); dg.root.rotation.y = h;
     const moving = cur.cmd === "forward" && a < 1, turning = (cur.cmd === "left" || cur.cmd === "right") && a < 1;
@@ -902,8 +918,8 @@ class LiveWorld {
     dg.body.rotation.z = 0; dg.body.position.x = 0; dg.head.rotation.z = 0;
     let eatQ = null;
     if (EAT) {
-      const u = (now - EAT.at) / 1000, cd = EAT.climb ? EAT_T.climb : EAT_T.dip;
-      if (u >= EAT.dur) EAT = null;
+      const u = (now - EAT.at) / 1000, cd = (EAT.climb ? EAT_T.climb : EAT_T.dip) * EAT.k;
+      if (u >= EAT.dur) { CATCH = EAT.pose ? {from: EAT.pose, at: now} : null; EAT = null; }
       else if (u < cd) {   // climb onto the rim / lean in, head dips, bite at q = 0.55
         const q = u / cd; eatQ = q;
         const env = q < 0.25 ? eIO(q / 0.25) : q > 0.75 ? eIO((1 - q) / 0.25) : 1, dip = q > 0.3 && q < 0.7 ? Math.sin(PI * (q - 0.3) / 0.4) : 0;
@@ -915,7 +931,7 @@ class LiveWorld {
           dg.head.rotation.z = -0.55 * env - 0.5 * dip;
         } else { dg.body.rotation.z = -0.12 * dip; dg.head.rotation.z = -0.7 * dip; }
       } else {             // one backflip about the pitch axis, pivoting at the body's centre, landing in the same pose
-        const q = (u - cd) / EAT_T.flip, th = 2 * PI * eIO(q), jump = 0.12 * Math.sin(PI * q), c = 0.09;
+        const q = (u - cd) / (EAT_T.flip * EAT.k), th = 2 * PI * eIO(q), jump = 0.12 * Math.sin(PI * q), c = 0.09;
         dg.body.rotation.z = th; dg.body.position.x = c * Math.sin(th); dg.body.position.y = c + jump - c * Math.cos(th);
         dg.legs.forEach((Lg, i) => { Lg.hip.rotation.z = (i < 2 ? 0.7 : -0.7) * Math.sin(PI * q); });
       }
@@ -932,7 +948,7 @@ class LiveWorld {
       const m = this.obj(n); m.visible = true; m.position.set(ox, z, -oy);
       if (n === "card") m.rotation.y = Math.atan2(-(x - ox), (y - oy)) + PI;
     }
-    if (EAT && eatQ != null && eatQ < 0.55 && !pos[EAT.name]) {   // the fruit stays until the bite
+    if (EAT && EAT.name && eatQ != null && eatQ < 0.55 && !pos[EAT.name]) {   // the fruit stays until the bite
       const m = this.obj(EAT.name); m.visible = true; m.position.set(EAT.p.x, EAT.p.z, -EAT.p.y);
     }
     const vi = n => { const j = NAMES.indexOf(n); return j < 0 ? null : cur.v[j]; };
@@ -944,7 +960,7 @@ class LiveWorld {
     // ---- line of sight to the biggest thing it sees; brightens with dopamine (ochre = from us, green = from itself)
     let target = null, best = 0;
     for (const L of cur.look || []) if (pos[L.n] && L.s > best) { best = L.s; target = L.n; }
-    if (EAT && eatQ != null && eatQ < 0.55) { target = EAT.name; if (!pos[target]) pos[target] = EAT.p; }
+    if (EAT && EAT.name && eatQ != null && eatQ < 0.55) { target = EAT.name; if (!pos[target]) pos[target] = EAT.p; }
     let k = 0, col = INK;
     if (flash && now >= flash.at) { k = flash.k * (1 - clamp((now - flash.at) / 1000 / LIVE.flashSec)); col = flash.col; }
     if (target && dg.root.visible) {
@@ -1062,9 +1078,29 @@ const _txt = {};
 function setText(id, s, html) { s = String(s); if (_txt[id] !== s) { _txt[id] = s; const e = document.getElementById(id); if (html) e.innerHTML = s; else e.textContent = s; } }
 const pretty = s => s.replace(/_/g, " ");
 const grp = x => (Array.isArray(x) ? x : String(x).split("+")).join(" in ");
+// what the dog is doing this tick, from the stream's own fields (src = which rule of the loop chose the command)
+function doing(f) {
+  if (!f || f.k === "look") return "";
+  if (f.eaten || f.ate) return "eating the " + (f.eaten || (typeof f.ate === "string" ? f.ate : "fruit"));
+  if (f.act === "climb") return "climbing into the " + (f.from || "bowl");
+  switch (f.src) {
+    case "steer": {
+      const v = f.vals || [], b = v.indexOf(Math.max(...v)); let n = null, bv = -1;
+      for (const L of f.look || []) if (L.t === b && L.n && L.n !== "?" && L.v > bv) { bv = L.v; n = L.n; }
+      return n ? "heading for the " + n : "heading for something it values";
+    }
+    case "explore": return "exploring";
+    case "scan": return "looking around";
+    case "search": return "searching";
+    case "bout": return "turning away";
+    case "bump": return "bumped into something";
+    case "avoid": return "steering clear";
+    default: return "";
+  }
+}
 function updateCaption() {
   if (!cur) return;
-  setText("cap", cur.cap || "");
+  setText("capt", cur.cap || ""); setText("act", STATE.done ? "" : doing(cur));
   let sub = "";
   const room = ROOMS[cur.room] ? ROOMS[cur.room].label : "";
   if (cur.k === "look") sub = "Photos only, the dog is not walking yet.";
@@ -1207,7 +1243,6 @@ function drawGraphs() {
     g.strokeStyle = INK; g.lineWidth = 1; g.beginPath(); g.moveTo(GL, mid); g.lineTo(w - GR, mid); g.stroke();
     g.font = FONT(12.5); g.fillStyle = SELF; g.fillText("from itself", w - GR + 14, top + hh / 2 + 5);
     g.fillStyle = US; g.fillText("from us", w - GR + 14, mid + 2 + hh / 2 + 5);
-    setText("g2note", "bar height ∝ √dopamine");
   }
 }
 const learnEl = document.getElementById("learn"), testsEl = document.getElementById("tests");
@@ -1230,8 +1265,12 @@ function cmpVerdict(t) {   // the comparison learner's own walk of the same test
 function updateSide() {
   if (!cur) return;
   const k = cur.cnt || {};
-  setText("nUs", k.sugar ?? 0); setText("nUs2", "sugar, the only reward we give");
-  setText("nSelf", selfCount); setText("nSelf2", k.self_frac != null ? `${Math.round(100 * k.self_frac)}% of all its dopamine` : "");
+  // rewards from us = ticks on which sugar was given (the same rule as the server's cnt.sugar), counted from the stream itself
+  let nSu = 0; for (const c of H) if (c.su > 0) nSu++;
+  const dm = MARKS.filter(m => m.kind === "done").pop(); if (dm && dm.sugar_total != null) nSu = dm.sugar_total;
+  if (k.sugar != null && k.sugar !== nSu && !updateSide._warned) { updateSide._warned = 1; console.warn("sugar count: stream ticks", nSu, "server cnt.sugar", k.sugar); }
+  setText("nUs", nSu);
+  setText("nSelf", selfCount);
   const thr = LIVE.thrFrac * appleRef(), hasRef = MARKS.some(m => m.kind === "values" && m.st === "train");
   const cm = cvMap(cur.cmp), sl = selLabel(cm), sv = sl ? cm[sl] : null;
   // what it has worked out: one table, aligned value columns
@@ -1244,7 +1283,7 @@ function updateSide() {
     else if (firstSeen[n] != null) s = "shown, not valued";
     rows += `<tr><td class="nm"><span class="dot" style="background:${lineCol(n)}"></span>${n}</td><td class="${cls}">${s}</td><td class="num">${v.toFixed(2)}</td>${sv ? `<td class="num cmpc">${sv[j].toFixed(2)}</td>` : ""}</tr>`;
   });
-  if (learnEl._h !== rows) { learnEl.innerHTML = rows; learnEl._h = rows; }
+  if (learnEl && learnEl._h !== rows) { learnEl.innerHTML = rows; learnEl._h = rows; }
   // tests: headline first
   const showC = SEL !== "none";
   let tr = `<tr><th></th><th>fly brain went to</th>${showC ? `<th>${cmpName()} went to</th>` : ""}</tr>`;
@@ -1267,14 +1306,7 @@ function updateSide() {
 }
 function setStatic() {
   const w = HELLO.wiring || {};
-  setText("subtitle", w.source && /FlyWire/.test(w.source) ? "Simulated dog, real fly wiring (FlyWire v783), learning as you watch" : "Simulated dog, synthetic fly-like wiring, learning as you watch");
-  const fn = document.getElementById("fn");
-  let base = "";
-  const b = HELLO.baselines || HELLO.rates;
-  if (typeof b === "string") base = " " + b;
-  else if (b && typeof b === "object") base = " Measured over many seeds: " + Object.entries(b).map(([k, v]) => `${k} ${typeof v === "object" ? JSON.stringify(v) : v}`).join("; ") + ".";
-  fn.textContent = `Computed live by demo_live.py; nothing is precomputed. Seed ${HELLO.seed}. A value is the brain's response to the object alone at 0.5 m (sugar = 1). ` +
-    `"Worked out" = above ${Math.round(LIVE.thrFrac * 100)}% of the apple's value after training.` + base;
+  setText("subtitle", w.source && /FlyWire/.test(w.source) ? "Real fly wiring, FlyWire v783" : "Synthetic fly-like wiring");
 }
 
 // ============================================================ controls
@@ -1332,7 +1364,7 @@ addEventListener("resize", fitStage);
 fitStage();
 connect(SERVER);
 requestAnimationFrame(loop);
-window.__live = {ingest, control, get state() { return {STATE, cur, H: H.length, MARKS: MARKS.length, EAT}; }};
+window.__live = {ingest, control, get state() { return {STATE, cur, H: H.length, MARKS: MARKS.length, EAT, dog: WORLD.dog.root.position.toArray().concat([WORLD.dog.body.rotation.z])}; }};
 </script>
 </body>
 </html>
@@ -1353,17 +1385,18 @@ TEMPLATE = r"""<!DOCTYPE html>
 html, body { margin:0; height:100%; background:var(--paper); overflow:hidden; color:var(--ink); font-family:var(--serif);
   -webkit-font-smoothing:antialiased; font-variant-numeric:tabular-nums; }
 #stage { position:absolute; left:0; top:0; width:1920px; height:1080px; transform-origin:0 0; background:var(--paper); }
-#top { position:absolute; left:40px; top:26px; right:40px; height:64px; display:flex; justify-content:space-between; align-items:flex-start;
+#top { position:absolute; left:40px; top:14px; right:40px; height:44px; display:flex; justify-content:space-between; align-items:center;
   border-bottom:1px solid var(--ink); }
-.title { font-size:36px; font-weight:600; letter-spacing:-0.2px; line-height:1; }
-.sub { font-family:var(--mono); font-size:14px; color:var(--ink2); margin-top:9px; letter-spacing:0.1px; }
+.ttl { display:flex; align-items:baseline; gap:18px; }
+.title { font-size:30px; font-weight:600; letter-spacing:-0.2px; line-height:1; }
+.sub { font-family:var(--mono); font-size:15px; color:var(--ink3); letter-spacing:0.1px; }
 .sub b { color:var(--ink); font-weight:600; }
 .sub .a { color:var(--us); } .sub .c { color:var(--self); }
-#pick { display:flex; gap:22px; align-items:center; font-family:var(--mono); font-size:14px; color:var(--ink2); padding-top:4px; }
+#pick { display:flex; gap:22px; align-items:center; font-family:var(--mono); font-size:14px; color:var(--ink2); }
 #pick label { display:flex; gap:8px; align-items:center; }
 select { font-family:var(--mono); font-size:14px; color:var(--ink); background:transparent; border:0; border-bottom:1px solid var(--ink2); border-radius:0; padding:2px 2px; }
-#world { position:absolute; left:40px; top:110px; width:1250px; height:820px; overflow:hidden; background:var(--paper2); outline:1px solid var(--ink); }
-#gl { position:absolute; left:0; top:0; width:1250px; height:820px; display:block; }
+#world { position:absolute; left:40px; top:72px; width:1250px; height:860px; overflow:hidden; background:var(--paper2); outline:1px solid var(--ink); }
+#gl { position:absolute; left:0; top:0; width:1250px; height:860px; display:block; }
 #fade { position:absolute; inset:0; background:var(--paper); opacity:0; pointer-events:none; }
 .view { position:absolute; overflow:hidden; pointer-events:none; }
 .vlab { position:absolute; left:16px; top:12px; font-family:var(--mono); font-size:15px; color:var(--ink); background:rgba(239,233,220,0.86); padding:3px 7px; }
@@ -1396,7 +1429,7 @@ select { font-family:var(--mono); font-size:14px; color:var(--ink); background:t
 #capsub { font-family:var(--mono); font-size:15px; color:var(--ink2); margin-top:8px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 #capsub b { color:var(--ink); font-weight:500; }
 #capsub .ffb { color:var(--ink2); margin-left:4px; }
-#side { position:absolute; left:1330px; top:110px; width:550px; height:950px; display:flex; flex-direction:column; }
+#side { position:absolute; left:1330px; top:72px; width:550px; height:988px; display:flex; flex-direction:column; }
 .ctrs { display:flex; gap:0; border-bottom:1px solid var(--rule); padding-bottom:10px; }
 .ctr { flex:1; }
 .ctr .n { font-family:var(--mono); font-size:40px; line-height:1; font-variant-numeric:tabular-nums; }
@@ -1442,10 +1475,7 @@ body.rec, body.rec * { cursor:none !important; }
 <body>
 <div id="stage">
   <div id="top">
-    <div>
-      <div class="title">Self-rewarding fly brain</div>
-      <div class="sub" id="subtitle"></div>
-    </div>
+    <div class="ttl"><span class="title">Self-rewarding fly brain</span><span class="sub" id="subtitle"></span></div>
     <div id="pick">
       <label>Compare with <select id="cmp">
         <option value="none">Nothing</option>
@@ -2197,7 +2227,7 @@ class World {
 
 // ============================================================ layout, views, overlay
 const stageEl = document.getElementById("stage"), worldEl = document.getElementById("world"), viewsEl = document.getElementById("views");
-const WW = 1250, WH = 820;
+const WW = 1250, WH = 860;
 let SCALE = 1;
 function fitStage() {
   const s = Math.min(innerWidth / 1920, innerHeight / 1080); SCALE = s;
@@ -2649,7 +2679,7 @@ if (!HAS_NET) document.querySelector('#cmp option[value="net"]').remove();
 
 // subtitle
 document.getElementById("subtitle").innerHTML =
-  D.real ? "Simulated dog, real fly wiring (FlyWire v783)" : "Simulated dog, synthetic fly-like wiring";
+  D.real ? "Real fly wiring, FlyWire v783" : "Synthetic fly-like wiring";
 
 // ---- start
 const qEnv = Q.get("env"); if (qEnv && (qEnv === "auto" || ROOMS[qEnv])) ENV = qEnv; envSel.value = ENV;
