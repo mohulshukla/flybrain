@@ -35,9 +35,18 @@ on (0, 0), dog heading in radians CCW from +x); rooms.json frame = sim + ROOM_OF
   {"kind": "putdown", "stage", "room", "pose": (x, y, heading), "objects"}   dog placed (scripted)
   {"kind": "tick", "stage", "room", "test" (None or test name), "pose", "cmd", "vals": [L, C, R] values that
    produced cmd (-1 = nothing / inhibited), "parts": [{"bin", "third", "thirds", "size", "cx", "value", "x"}],
-   "dop": [from us, from itself] this tick, "ate", "sugar", "sugar_total", "learned",
+   "dop": [from us, from itself] this tick, "ate" (bool), "sugar", "sugar_total", "learned",
+   "act": "climb" or None, "eaten": fruit name eaten this tick or None, "from": container climbed or None,
    "objects": [(name, x, y, radius, inside)], "img"}         one control tick (brain_loop)
-  {"kind": "eat", "stage", "food", "sugar" (0 in strict), "pose"}   the dog ate a fruit (it disappears)
+  {"kind": "eat", "stage", "food", "from" (container or None), "sugar" (0 in strict), "pose"}
+                                                             the dog ate a fruit (it disappears)
+  {"kind": "climb", "stage" (or test name), "container", "fruit" (None = empty), "pose"}   climb starts
+CLIMB: arriving at the rim of a bowl or cup (within r + 0.11 m, facing it) makes the BODY climb onto the
+rim for SimBody.CLIMB_TICKS=6 ticks (pose moves onto the rim, motor commands ignored, tick events carry
+act="climb"); on tick 3 any fruit inside is eaten (sugar in natural) and disappears; then the dog steps
+back off. An empty container gives nothing. Fruit inside a container can only be eaten by climbing.
+The climb is a body reflex (like the bite), not steering: the brain still decides where to walk.
+Mats are flat: the dog can walk onto them.
   {"kind": "test_result", "test", "first": "target"|"other"|None, "target", "other", "side"}
 
 OLDER STORY (--story roam, run_roam): one control loop (`brain_loop`) in a bare arena. The loop only talks to an abstract `Body` (frame / send / ate) and takes the feature extractor as a
@@ -375,8 +384,13 @@ class SimBody(Body):
     DOG_R = 0.06       # dog body radius: it cannot get closer than OBJ_R + DOG_R to an object centre
     EAT_DIST = 0.24    # touching the apple (centre distance)
     REARM_DIST = 0.30  # a new bite needs the dog to have backed off this far
+    CONTAINERS = ("bowl", "cup")  # things fruit can sit IN: the dog climbs onto the rim to get at it
+    FLAT = ("mat",)               # things the dog can walk onto
+    CLIMB_TICKS = 6               # ticks spent on the rim (the bite happens on tick CLIMB_BITE)
+    CLIMB_BITE = 3
 
-    def __init__(self, seed=0, realism: Realism = DEFAULT, half=1.25, foods=("apple",), consume=False):
+    def __init__(self, seed=0, realism: Realism = DEFAULT, half=1.25, foods=("apple",), consume=False,
+                 climb=False):
         self.arena = Arena(seed=seed, noise=realism.cam_noise, jitter=realism.jitter,
                            motion_noise=realism.motion_noise)
         self.rz = realism
@@ -385,6 +399,12 @@ class SimBody(Body):
         self.buf, self.armed = [], True
         self.foods, self.consume = tuple(foods), consume  # consume: an eaten fruit disappears
         self.last_eaten, self.on_eat = None, None         # on_eat(name) is called just before ate() -> True
+        # climb (walk story): arriving at the rim of a container (bowl / cup) makes the body climb onto it
+        # for CLIMB_TICKS ticks (a reflex of the body, like the bite; motor commands are ignored meanwhile)
+        # and eat any fruit inside. An empty container gives nothing. Fruit inside a container can only
+        # be eaten this way. act / act_info describe the current tick for the replay / 3D page.
+        self.climb, self.climbing, self.climb_armed = climb, None, True
+        self.act, self.act_info, self.on_climb = None, None, None  # on_climb(container, fruit or None)
 
     # ---- the experimenter (not the loop): rearrange the arena and put the dog down
     def setup(self, objects, pose, pose_noise=(0.05, 0.15)):
@@ -399,6 +419,7 @@ class SimBody(Body):
         a.pose(x + self.rng.normal(0, pose_noise[0]), y + self.rng.normal(0, pose_noise[0]),
                h + self.rng.normal(0, pose_noise[1]))
         self.buf, self.armed = [], True
+        self.climbing, self.climb_armed, self.act, self.act_info = None, True, None, None
 
     # ---- Body
     def frame(self):
@@ -409,16 +430,78 @@ class SimBody(Body):
     def send(self, cmd):
         if cmd not in CMDS:
             raise ValueError(cmd)
+        if self.climbing is not None:  # on the rim: the body is busy
+            return
         u = self.rng.random()
         n = 0 if u < self.rz.p_drop else (2 if u > 1 - self.rz.p_repeat else 1)
         for _ in range(n):
             self._move(cmd)
 
-    def ate(self):
-        """Touching a fruit = at the rim of whatever it sits in (bowl) or of the fruit itself."""
+    def _inside(self, o):
         a = self.arena
+        cont = [c for c in a.objects if c is not o and c.r > o.r and np.hypot(c.x - o.x, c.y - o.y) < c.r - o.r + 1e-6]
+        return min(cont, key=lambda c: c.r) if cont else None
+
+    def _climb_tick(self):
+        """Advance / start a climb. Returns the fruit eaten this tick (or None)."""
+        a = self.arena
+        self.act, self.act_info = None, None
+        c = self.climbing
+        if c is None:
+            if not self.climb_armed:  # a new climb needs the dog to have backed off the rim
+                if all(np.hypot(o.x - a.x, o.y - a.y) > o.r + self.DOG_R + 0.15
+                       for o in a.objects if o.name in self.CONTAINERS):
+                    self.climb_armed = True
+                return None
+            for o in a.objects:
+                if o.name not in self.CONTAINERS:
+                    continue
+                d = np.hypot(o.x - a.x, o.y - a.y)
+                bearing = (np.arctan2(o.y - a.y, o.x - a.x) - a.heading + np.pi) % (2 * np.pi) - np.pi
+                if d < o.r + self.DOG_R + 0.05 and abs(bearing) < 1.0:
+                    inside = [f for f in a.objects if f.name in self.foods and self._inside(f) is o]
+                    u = np.array([a.x - o.x, a.y - o.y]) / max(d, 1e-9)
+                    c = self.climbing = {"c": o, "t": 0, "food": inside[0] if inside else None,
+                                         "back": (o.x + u[0] * (o.r + self.DOG_R + 0.02),
+                                                  o.y + u[1] * (o.r + self.DOG_R + 0.02))}
+                    a.x, a.y = o.x + u[0] * o.r, o.y + u[1] * o.r  # front paws on the rim
+                    a.heading = float(np.arctan2(o.y - a.y, o.x - a.x))
+                    self.climb_armed = False
+                    if self.on_climb:
+                        self.on_climb(o.name, c["food"].name if c["food"] is not None else None)
+                    break
+            if c is None:
+                return None
+        c["t"] += 1
+        eaten = None
+        if c["t"] == self.CLIMB_BITE and c["food"] is not None and c["food"] in a.objects:
+            eaten = c["food"]
+        self.act = "climb"
+        self.act_info = {"from": c["c"].name, "ate": eaten.name if eaten is not None else None,
+                         "had_food": c["food"] is not None, "t": c["t"]}
+        if c["t"] >= self.CLIMB_TICKS:  # climb back down
+            a.x, a.y = c["back"]
+            self.climbing = None
+        return eaten
+
+    def ate(self):
+        """Touching a fruit = at the rim of whatever it sits in (bowl) or of the fruit itself.
+        With climb=True, fruit inside a container is eaten only by climbing onto the container."""
+        a = self.arena
+        if self.climb and self.consume:
+            food = self._climb_tick()
+            if food is not None:
+                self.last_eaten = food.name
+                if self.on_eat:
+                    self.on_eat(food.name)
+                a.objects.remove(food)
+                return True
+            if self.climbing is not None or self.act == "climb":
+                return False
         best = None
         for food in (o for o in a.objects if o.name in self.foods):
+            if self.climb and self._inside(food) is not None and self._inside(food).name in self.CONTAINERS:
+                continue
             d = float(np.hypot(food.x - a.x, food.y - a.y))
             outer = max(o.r for o in a.objects if np.hypot(o.x - food.x, o.y - food.y) < 0.01)
             eat = max(self.EAT_DIST, outer + self.DOG_R + 0.05)
@@ -448,7 +531,8 @@ class SimBody(Body):
         a.move(cmd)
         lim = self.half - self.DOG_R
         blocked = abs(a.x) > lim or abs(a.y) > lim or any(
-            np.hypot(o.x - a.x, o.y - a.y) < o.r + self.DOG_R for o in a.objects)
+            np.hypot(o.x - a.x, o.y - a.y) < o.r + self.DOG_R for o in a.objects
+            if not (self.climb and o.name in self.FLAT))
         if blocked:
             a.x, a.y = x0, y0
 
@@ -1197,7 +1281,7 @@ WALK_TITLES = {"train": "Reward training: apple photos + sugar", "check": "Kitch
 
 def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism: Realism = DEFAULT,
              params: LoopParams = None, brain_kw=None, n_train=20, n_check=2, check_ticks=120,
-             route="journey", test_ticks=150, tests=WALK_TESTS, ticks_scale=1.0, puts=None):
+             route="journey", test_ticks=150, tests=WALK_TESTS, ticks_scale=1.0, puts=None, climb=True):
     """Walk story: reward training, an apple check, the rooms of ROUTES[route] (the dog is put down and
     walks), then tests with learning off. Returns {"values": {stage: {object: value}}, "tests": {name:
     {"first": "target"|"other"|None, ...}}, "sugar": per room, "check_reached", "apple_views", "ticks",
@@ -1209,7 +1293,7 @@ def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism
     brain = SelfRewardBrain(wiring, N_BINS, seed=seed, **kw)
     if usage_rate is not None:
         brain.usage_rate = usage_rate
-    body = SimBody(seed=seed, realism=realism, half=WALK_HALF, foods=WALK_FOODS, consume=True)
+    body = SimBody(seed=seed, realism=realism, half=WALK_HALF, foods=WALK_FOODS, consume=True, climb=climb)
     ro = Arena(seed=10_000 + seed)
     g = np.random.default_rng(3000 + seed)       # start poses, test sides (the experimenter)
     eaten = {}                                    # {stage: {fruit: count}}
@@ -1223,8 +1307,21 @@ def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism
             out["orange_first_bite_stage"] = st_
         if cur["test"]:  # eating a fruit in a test counts as reaching it (it can happen before the scoring radius)
             cur["eat_pose"] = body.truth()[0]
-        emit({"kind": "eat", "stage": st_, "food": name, "sugar": give, "pose": body.truth()[0]})
+        frm = body.act_info["from"] if body.act == "climb" else None
+        emit({"kind": "eat", "stage": st_, "food": name, "from": frm, "sugar": give, "pose": body.truth()[0]})
     body.on_eat = on_eat
+    climbs = {}                                   # {stage: {"full": n, "empty": n}}
+
+    def on_climb(container, fruit):
+        st_ = cur["test"] or cur["stage"]
+        d = climbs.setdefault(st_, {"full": 0, "empty": 0, "empty_bowl": []})
+        d["full" if fruit else "empty"] += 1
+        if fruit is None and container == "bowl" and not cur["test"]:
+            # bowl value just before an empty-bowl climb, and 30 ticks later (filled in by ev)
+            d["empty_bowl"].append([walk_value(brain, ro, "bowl"), None])
+            cur["pending_bowl"] = (d["empty_bowl"][-1], stats.ticks + 30)
+        emit({"kind": "climb", "stage": st_, "container": container, "fruit": fruit, "pose": body.truth()[0]})
+    body.on_climb = on_climb
     rng = np.random.default_rng(seed + 31)        # the loop's own randomness
     stats = LoopStats()
     emit = on_event or (lambda e: None)
@@ -1237,7 +1334,13 @@ def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism
     def ev(e):
         pose, _ = body.truth()
         e.update(stage=cur["stage"], room=cur["room"], test=cur["test"], pose=pose,
-                 objects=body.truth_full(), sugar_total=stats.sugar)
+                 objects=body.truth_full(), sugar_total=stats.sugar, act=body.act,
+                 eaten=body.act_info["ate"] if body.act == "climb" else (body.last_eaten if e.get("ate") else None),
+                 **{"from": body.act_info["from"] if body.act == "climb" else None})
+        pb = cur.get("pending_bowl")
+        if pb and stats.ticks >= pb[1]:
+            pb[0][1] = walk_value(brain, ro, "bowl")
+            cur["pending_bowl"] = None
         emit(e)
 
     emit({"kind": "stage", "stage": "train", "brain": brain})
@@ -1331,6 +1434,7 @@ def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism
     out["ticks"] = stats.ticks
     out["sugar_total"] = stats.sugar
     out["eaten"] = eaten
+    out["climbs"] = climbs
     return out
 
 
