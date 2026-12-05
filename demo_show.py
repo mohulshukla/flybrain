@@ -570,12 +570,12 @@ select { font:inherit; font-size:16px; color:var(--ink); background:#11151c; bor
 #fade { position:absolute; inset:0; background:#000; opacity:0; pointer-events:none; }
 .view { position:absolute; overflow:hidden; pointer-events:none; }
 .vlab { position:absolute; left:20px; top:16px; font-size:21px; font-weight:650; text-shadow:0 1px 8px #000; }
-.vlab small { display:block; font-size:15px; font-weight:500; color:var(--mute); margin-top:2px; }
+.vlab small { display:block; font-size:18px; font-weight:600; color:#c3cad5; margin-top:2px; }
 .vsep { position:absolute; top:0; bottom:0; width:2px; background:#06070a; }
 .cam { position:absolute; right:18px; top:16px; text-align:right; }
 .cam canvas { display:block; image-rendering:pixelated; image-rendering:crisp-edges; border-radius:4px;
   box-shadow:0 0 0 1px rgba(255,255,255,0.16), 0 6px 24px rgba(0,0,0,0.6); background:#888; }
-.cam span { display:block; font-size:14px; color:#cfd5de; margin-top:6px; text-shadow:0 1px 6px #000; }
+.cam span { display:block; font-size:18px; font-weight:600; color:#cfd5de; margin-top:6px; text-shadow:0 1px 6px #000; }
 .ff { position:absolute; left:20px; top:76px; font-size:17px; font-weight:700; color:#0b0d11; background:#e8edf4;
   border-radius:6px; padding:3px 9px; letter-spacing:0.5px; opacity:0; transition:opacity .25s; }
 .lab { position:absolute; left:0; top:0; white-space:nowrap; transform:translate(-50%,-100%); font-weight:650;
@@ -633,7 +633,7 @@ canvas.g { display:block; width:574px; cursor:crosshair; }
 .lr .st { color:var(--dim); flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .lr .st.y { color:var(--ink); } .lr .st.y.c { color:var(--cyan); } .lr .st.y.a { color:var(--amber); }
 .lr .bs { font-size:14.5px; color:var(--dim); white-space:nowrap; max-width:190px; overflow:hidden; text-overflow:ellipsis; }
-#fn { position:absolute; left:0; right:0; bottom:0; font-size:12.5px; line-height:1.35; color:var(--dim); }
+#fn { position:absolute; left:0; right:0; bottom:0; font-size:15px; line-height:1.35; color:#6f7888; }
 #fn .netnote { margin-top:4px; }
 #fn .netnote { color:#8f98a8; }
 #foot { position:absolute; left:34px; right:34px; top:1048px; height:26px; display:flex; align-items:center; gap:12px;
@@ -645,6 +645,17 @@ canvas.g { display:block; width:574px; cursor:crosshair; }
 #tm { font-variant-numeric:tabular-nums; min-width:92px; text-align:right; }
 body.rec #foot, body.rec #pick { display:none; }
 body.rec, body.rec * { cursor:none !important; }
+#dim { position:absolute; inset:0; background:rgba(5,6,9,0.78); opacity:0; pointer-events:none; }
+#montage { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; opacity:0; pointer-events:none; }
+#montage .mh { font-size:30px; font-weight:750; letter-spacing:-0.3px; margin-bottom:4px; }
+#montage .ms { font-size:20px; color:var(--mute); margin-bottom:18px; }
+#montage .ms b { color:var(--amber); font-variant-numeric:tabular-nums; }
+#montage .grid { display:grid; gap:14px 22px; }
+.tile { position:relative; opacity:0; transform:translateY(10px); transition:none; }
+.tile canvas { display:block; image-rendering:pixelated; image-rendering:crisp-edges; border-radius:5px; box-shadow:0 0 0 1px rgba(255,255,255,0.14), 0 8px 26px rgba(0,0,0,0.6); }
+.tile .tk { position:absolute; right:-10px; top:-10px; background:var(--amber); color:#0b0d11; font-size:15px; font-weight:800; border-radius:999px; padding:3px 10px; box-shadow:0 2px 10px rgba(0,0,0,0.5); }
+.tile .tn { position:absolute; left:8px; bottom:6px; font-size:14px; font-weight:700; color:#fff; text-shadow:0 1px 4px #000; }
+.tile.cur canvas { box-shadow:0 0 0 2px var(--amber), 0 0 30px rgba(255,171,46,0.45); }
 #err { position:absolute; left:40px; top:120px; color:#ff8a7d; font-size:18px; white-space:pre-wrap; }
 </style>
 </head>
@@ -668,6 +679,8 @@ body.rec, body.rec * { cursor:none !important; }
     <canvas id="gl"></canvas>
     <div id="views"></div>
     <div id="vign"></div>
+    <div id="dim"></div>
+    <div id="montage"><div class="mh">Reward training</div><div class="ms"></div><div class="grid"></div></div>
     <div id="card"><div class="band"></div><div class="txt"><span class="num"></span><span class="t"></span></div></div>
     <div id="fade"></div>
   </div>
@@ -758,14 +771,14 @@ const STAGES = {
   final: {n: 5, card: "Result", cap: D.summary, sub: ""},
 };
 if (D.source === "together") Object.assign(STAGES, {
-  teach: {n: 2, card: "We reward it once", cap: "We reward it once: the apple.", sub: "Apple + sugar · the only reward we ever give it"},
+  teach: {n: 2, card: "We teach it one thing", cap: "First we teach it one thing: apples are good.", sub: "", montage: true},
   A: {n: 3, card: "The apple sits next to a bowl", cap: "Now the apple sits next to a bowl. No reward.", sub: "Watch for cyan: dopamine the brain fires on its own",
       learnedCap: ["bowl", "It learns to like the bowl."]},
   B: {n: 4, card: "The apple is gone", cap: "The bowl next to a card. No apple, no reward.", sub: "The apple is not here",
       learnedCap: ["card", "It learns to like the card."]},
   ctrl: {n: 4, card: "A box on its own", cap: "A green box on its own. No reward.", sub: "Nothing valued is next to it"},
 });
-const SEG_LABELS = D.source === "together" ? ["It knows nothing", "We reward it once", "Apple + bowl", "Bowl + card", "The test"]
+const SEG_LABELS = D.source === "together" ? ["It knows nothing", "Reward training", "Apple + bowl", "Bowl + card", "The test"]
   : ["It knows nothing", "We reward it once", "Bowl → apple", "Card → bowl", "The test"];
 const SEG_STAGE = ["intro", "teach", "A", "B", "test_card"];
 
@@ -916,7 +929,7 @@ function runState(r, t) {
     S.img = f.img; S.k = tm.gd / PACE.glance;
     const lu = u - (d - tm.leave);
     f.ob.forEach((o, j) => {
-      const ob = {name: o[0], x: o[1], y: o[2], a: 1, dropU: (u - j * tm.drop * 0.25) / (tm.drop * 0.8), drop: true};
+      const ob = {name: o[0], x: o[1], y: o[2], a: 1, dropU: MONTAGE && f.st === "teach" ? 5 : (u - j * tm.drop * 0.25) / (tm.drop * 0.8), drop: true};
       if (lu > 0) ob.leaveU = clamp(lu / tm.leave);
       S.objs.push(ob);
     });
@@ -937,7 +950,7 @@ function runState(r, t) {
       const to = before && before[0] !== here[0] ? {name: before[0], x: before[1], y: before[2]} : null;
       const from = {x: here[1], y: here[2]};
       const k = clamp(tm.gd / PACE.glance, 0.2, 1);
-      if (f.su && j === 0) S.fx.push({type: "sugar", u: su, k});
+      if (f.su && j === 0 && !MONTAGE) S.fx.push({type: "sugar", u: su, k});
       if (r.kind === "fly") {
         if ((g[2] || 0) > 1e-6) S.fx.push({type: "self", u: su, k, s: clamp((g[2] || 0) / DS_REF, 0.08, 1.6), to, from,
           counted: !f.su && g[2] > D.selfThr, ff: S.ff, gi: j});
@@ -1381,11 +1394,10 @@ class World {
     for (const o of S.objs) {
       const m = this.objs[o.name]; m.visible = true;
       let yy = 0, sc = 1, a = o.a;
-      if (o.dropU != null) { const u = clamp(o.dropU); yy = u < 1 ? 0.6 * Math.pow(1 - u, 2) : 0;
-        const b = clamp((o.dropU - 1) / 0.6); if (o.dropU >= 1 && b < 1 && !REDUCED) { sc = 1 + 0.08 * Math.sin(b * PI) * (1 - b); } }
+      if (o.dropU != null) { const u = clamp(o.dropU); yy = 0; sc = 0.35 + 0.65 * eOut(u); a = Math.min(a, clamp(u * 2)); }
       if (o.leaveU != null) { const u = eIO(o.leaveU); yy = 0.18 * u; sc = 1 - 0.35 * u; a = 1 - clamp(u * 1.4); }
-      if (S.st.startsWith("test") && o.a < 1) { yy = 0.5 * Math.pow(1 - o.a, 2); sc = 0.6 + 0.4 * o.a; }
-      m.position.set(o.x, yy, -o.y); m.scale.set(sc, sc * (o.dropU != null && o.dropU >= 1 && o.dropU < 1.6 ? 1 - 0.06 * Math.sin(clamp((o.dropU - 1) / 0.6) * PI) : 1), sc);
+      if (S.st.startsWith("test") && o.a < 1) { yy = 0; sc = 0.35 + 0.65 * o.a; }
+      m.position.set(o.x, yy, -o.y); m.scale.set(sc, sc, sc);
       if (o.name === "card") m.rotation.y = Math.atan2(o.x - S.dog[0], o.y - S.dog[1]) * 0 + Math.atan2(-(S.dog[0] - o.x), (S.dog[1] - o.y)) + PI;
       m.visible = a > 0.02;
       if (o.leaveU == null) halo(o.name, o.x, o.y, clamp(a));
@@ -1511,7 +1523,7 @@ function makeView(run, rect, label, sub) {
   const cam = document.createElement("div"); cam.className = "cam";
   const cv = document.createElement("canvas"); cv.width = D.camW; cv.height = D.camH;
   const z = rect.w > 900 ? 3 : 2; cv.style.width = D.camW * z + "px"; cv.style.height = D.camH * z + "px";
-  const sp = document.createElement("span"); sp.textContent = "what the brain sees (its actual input)";
+  const sp = document.createElement("span"); sp.textContent = "what the brain sees";
   cam.appendChild(cv); cam.appendChild(sp); el.appendChild(cam);
   const ff = document.createElement("div"); ff.className = "ff"; ff.textContent = PACE.ffLabel; el.appendChild(ff);
   const ver = document.createElement("div"); ver.className = "verdict"; el.appendChild(ver);
@@ -1539,7 +1551,7 @@ function setCompare(c) {
   buildTL([FLY].concat(c === "none" ? [] : [BY[c]]));
   if (st) { const s = TL.segs.find(q => q.st === st); T = s ? Math.min(s.t1, s.t0 + rel) : tFrac * TL.T; }
   document.getElementById("side").classList.toggle("tight", c === "net");
-  buildLearnList(); setFootnote(); drawGraphs(true);
+  buildLearnList(); setFootnote(); buildMontage(); drawGraphs(true);
 }
 
 // ============================================================ camera framing (eases between shots)
@@ -1624,7 +1636,7 @@ function fitCanvas(cv) {
   const g = cv.getContext("2d"); g.setTransform(px, 0, 0, px, 0, 0); g.clearRect(0, 0, w, h); return {g, w, h};
 }
 const FONT = (s, w = 500) => `${w} ${s}px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif`;
-const PHASE_SHORT = D.source === "together" ? {teach: "reward once", A: "apple + bowl", B: "bowl + card", ctrl: "box", test_card: "test", test_box: "test 2"}
+const PHASE_SHORT = D.source === "together" ? {teach: "training", A: "apple + bowl", B: "bowl + card", ctrl: "box", test_card: "test", test_box: "test 2"}
   : {teach: "reward once", A: "bowl → apple", B: "card → bowl", ctrl: "box", test_card: "test", test_box: "test 2"};
 function bands(g, X, top, bot, labels) {
   TL.segs.forEach((s, i) => {
@@ -1668,7 +1680,7 @@ function drawGraphs(force) {
       });
     });
     // direct labels at the line ends (de-collided)
-    const lab = ends.filter(e => e.ri === 0).sort((a, b) => a.y - b.y);
+    const lab = ends.filter(e => e.ri === 0 && FLY._seen[e.n] != null && FLY._seen[e.n] <= tEnd).sort((a, b) => a.y - b.y);
     for (let i = 1; i < lab.length; i++) if (lab[i].y - lab[i - 1].y < 17) lab[i].y = lab[i - 1].y + 17;
     const over = lab.length ? lab[lab.length - 1].y - (bot - 4) : 0; if (over > 0) lab.forEach(e => e.y -= over);
     const xe = X(tEnd);
@@ -1774,10 +1786,8 @@ function setFootnote() {
       ` ${BY.net.netInfo}; values calibrated to the fly's apple after step 2 (baselines.py).</div>`;
   }
   document.getElementById("fn").innerHTML =
-    `“Learned” = value ≥ ${Math.round(D.thrFrac * 100)}% of the apple's value after step 2 (dashed line). Self-reward counted when its own dopamine exceeds ${Math.round(D.selfFrac * 100)}% of a sugar reward. ` +
-    `Rooms are illustrative: the model sees only the camera strip (inset). ` +
-    (D.full ? "" : "Not shown: a short green-box control ran before the test. ") +
-    `All values, rewards and moves are recorded (seed ${D.seed}, ${D.wiring} wiring).` + net;
+    `“Learned” = value ≥ ${Math.round(D.thrFrac * 100)}% of the apple's value after step 2. Rooms are scenery: the brain sees only the inset strip. ` +
+    `All data recorded (seed ${D.seed}, ${D.wiring}).` + net;
 }
 
 // ============================================================ captions, cards, progress
@@ -1825,6 +1835,45 @@ function updateCaption(S) {
   document.getElementById("fade").style.opacity = (0.9 * fade).toFixed(3);
 }
 
+// ============================================================ reward-training montage (together source, step 2)
+const MONTAGE = D.source === "together";
+let MT = [];
+function buildMontage() {
+  const grid = document.querySelector("#montage .grid"); grid.innerHTML = ""; MT = [];
+  if (!MONTAGE) return;
+  const seg = TL.segs.find(q => q.st === "teach"); if (!seg) return;
+  const fr = [];
+  for (let i = seg.a; i <= seg.b; i++) if (FLY.frames[i].k === "see") fr.push(i);
+  const n = fr.length, cols = n > 6 ? 2 : 1, z = n > 6 ? 3 : 4;
+  grid.style.gridTemplateColumns = `repeat(${cols}, auto)`;
+  fr.forEach((i, j) => {
+    const f = FLY.frames[i], tile = document.createElement("div"); tile.className = "tile";
+    const cv = document.createElement("canvas"); cv.width = D.camW; cv.height = D.camH;
+    cv.style.width = D.camW * z + "px"; cv.style.height = D.camH * z + "px";
+    cv.getContext("2d").drawImage(camImage(f.img), 0, 0);
+    tile.appendChild(cv);
+    tile.insertAdjacentHTML("beforeend", (f.su ? `<span class="tk">✓ reward</span>` : "") + `<span class="tn">example ${j + 1}</span>`);
+    grid.appendChild(tile);
+    MT.push({el: tile, t: TL.fT[i] + seeTiming(f).drop * 0.5, su: f.su, d: TL.fD[i]});
+  });
+  STAGES.teach.sub = `${MT.filter(m => m.su).length} example views of the apple, each paired with reward · the only reward it ever gets from us`;
+}
+function updateMontage() {
+  const el = document.getElementById("montage"), dim = document.getElementById("dim");
+  if (!MONTAGE || !MT.length) { el.style.opacity = 0; dim.style.opacity = 0; return; }
+  const seg = TL.segs.find(q => q.st === "teach");
+  const a = clamp((T - (seg.tc - 0.35)) / 0.35) * (1 - clamp((T - (seg.t1 - 0.45)) / 0.45));
+  el.style.opacity = a.toFixed(3); dim.style.opacity = a.toFixed(3);
+  let k = 0, ks = 0;
+  MT.forEach((m, j) => {
+    const u = clamp((T - m.t) / 0.3); if (T >= m.t) { k = j + 1; if (m.su) ks++; }
+    m.el.style.opacity = u.toFixed(3); m.el.style.transform = `translateY(${(10 * (1 - eOut(u))).toFixed(1)}px)`;
+    m.el.classList.toggle("cur", T >= m.t && T < m.t + m.d);
+  });
+  const ms = document.querySelector("#montage .ms"), txt = `apple examples: <b>${k}</b> of ${MT.length} · rewarded: <b>${ks}</b>`;
+  if (ms.innerHTML !== txt) ms.innerHTML = txt;
+}
+
 // ============================================================ main render
 let T = 0, playing = false, speed = 1, lastNow = 0, lastT = -1;
 function render(now) {
@@ -1868,6 +1917,7 @@ function drawAll(dtReal) {
     } else v.ver.style.opacity = 0;
   }
   updateCaption(S0);
+  updateMontage();
   updateSide();
   drawGraphs(false);
   const sc = document.getElementById("scrub"); if (document.activeElement !== sc) sc.value = Math.round(1000 * T / TL.T);
