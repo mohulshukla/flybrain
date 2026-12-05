@@ -63,6 +63,16 @@ def real_wiring(min_syn=5) -> MBWiring:
     import sys
     from pathlib import Path
 
+    cache = Path(__file__).resolve().parent / "mb_wiring_flywire783.npz"
+    if cache.exists() and min_syn == 5:  # small extracted copy: no kit, pandas or download needed
+        z = np.load(cache)
+        mats = {}
+        for k in ("kc_pn", "mbon_kc", "dan_mbon", "mbon_dan"):
+            m = np.zeros(tuple(z[k + "_shape"]))
+            m[z[k + "_post"], z[k + "_pre"]] = z[k + "_syn"]
+            mats[k] = m
+        return MBWiring(dan_sign=z["dan_sign"].astype(float), source="FlyWire v783", beta=1.5, **mats)
+
     import pandas as pd
 
     kit = Path(__file__).resolve().parent / "kit"  # the Neuraffica starter kit, cloned here
@@ -96,7 +106,7 @@ def real_wiring(min_syn=5) -> MBWiring:
     sl = {k: slice(off[i], off[i + 1]) for i, k in enumerate(idx)}
     dan_types = ct[groups["DAN"]].to_numpy()
     _ = _sign_of  # transmitter signs are in the kit if you want inhibitory MBONs later
-    return MBWiring(
+    w = MBWiring(
         kc_pn=W[sl["KC"], sl["PN"]], mbon_kc=W[sl["MBON"], sl["KC"]],
         dan_mbon=W[sl["DAN"], sl["MBON"]], mbon_dan=W[sl["MBON"], sl["DAN"]],
         dan_sign=np.where(np.char.startswith(dan_types.astype(str), "PAM"), 1.0, -1.0),
@@ -106,6 +116,15 @@ def real_wiring(min_syn=5) -> MBWiring:
         # still decaying. Controls built from this wiring inherit the same gain.
         beta=1.5,
     )
+    if min_syn == 5:  # save the extracted mushroom body so others can skip the 852 MB download
+        out = {"dan_sign": w.dan_sign.astype(np.int8)}
+        for k in ("kc_pn", "mbon_kc", "dan_mbon", "mbon_dan"):
+            m = getattr(w, k)
+            post, pre = np.nonzero(m)
+            out.update({k + "_shape": np.array(m.shape), k + "_post": post.astype(np.int32),
+                        k + "_pre": pre.astype(np.int32), k + "_syn": m[post, pre].astype(np.int32)})
+        np.savez_compressed(cache, **out)
+    return w
 
 
 def _rewire(a: np.ndarray, g, swaps_per_edge=10) -> np.ndarray:
