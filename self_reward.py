@@ -203,18 +203,41 @@ class SelfRewardBrain:
         self.usage_rate = 0.2
         self.prev = None                           # (k, m, innate) of the previous step
         self.v_peak = 0.0                          # highest value it has ever predicted
+        # Speed-ups below are bit-exact with the plain maths (checked against the original file):
+        # G is kept zero off real synapses (every write is masked), so G * mask == G, and only the
+        # ~5% active Kenyon cells' columns are read / written. The dense PN -> KC product is kept
+        # (a sparse one rounds differently and can flip near-ties in the winner-take-all), but its
+        # winners are cached per input (glances a -> b -> a and value() then step() repeat views).
+        self._enc_cache = {}
+        self._enc_src = None                       # (kc_pn, k_active) the cache was built for
 
     def encode(self, x) -> np.ndarray:
         pn = np.asarray(x, float)[self.feat_to_pn]
-        h = self.kc_pn @ pn
-        k = np.zeros_like(h)
-        top = np.argpartition(h, -self.k_active)[-self.k_active:]
+        src = self._enc_src
+        if src is None or src[0] is not self.kc_pn or src[1] != self.k_active:
+            self._enc_cache.clear()                # kc_pn swapped (e.g. for a sparse copy) or k changed
+            self._enc_src = src = (self.kc_pn, self.k_active)
+        key = pn.tobytes()
+        top = self._enc_cache.get(key)
+        if top is None:
+            h = self.kc_pn @ pn
+            top = np.argpartition(h, -self.k_active)[-self.k_active:]
+            if len(self._enc_cache) >= 2048:
+                self._enc_cache.clear()
+            self._enc_cache[key] = top
+        k = np.zeros(self.kc_pn.shape[0])
         k[top] = 1.0  # APL-style global inhibition: winners only
         return k
 
     def mbon(self, k) -> np.ndarray:
-        n = np.maximum(self.mask @ k, 1.0)         # active real synapses onto each MBON
-        return (self.G * self.mask) @ k / n
+        top = np.flatnonzero(k)
+        n = np.maximum(self.mask[:, top] @ k[top], 1.0)  # active real synapses onto each MBON
+        G = self.G
+        if G is not getattr(self, "_G_ok", None):  # a new G object was assigned: check it is masked
+            if not np.array_equal(G * self.mask, G):
+                return (G * self.mask) @ k / n
+            self._G_ok = G
+        return G @ k / n
 
     def value(self, x) -> float:
         """Predicted reward for a view. Steer toward the larger one."""
@@ -225,10 +248,14 @@ class SelfRewardBrain:
         k, m, innate = self.prev
         dan = innate + self.beta * (self.Fb @ future_m)  # dopamine = innate + self-predicted
         delta = self.T @ dan - m
-        gate = 1.0 / (1.0 + self.usage) if self.gated else 1.0  # used KCs are protected
-        self.G += self.lr * np.outer(delta, k * gate) * self.mask
-        np.clip(self.G, 0, None, out=self.G)
-        self.usage += self.usage_rate * k
+        top = np.flatnonzero(k)  # inactive KCs (k = 0) get a zero update: touch only active columns
+        kt = k[top]
+        gate = 1.0 / (1.0 + self.usage[top]) if self.gated else 1.0  # used KCs are protected
+        sub = self.G[:, top]
+        sub += self.lr * np.outer(delta, kt * gate) * self.mask[:, top]
+        np.clip(sub, 0, None, out=sub)
+        self.G[:, top] = sub
+        self.usage[top] += self.usage_rate * kt
 
     def step(self, x, sugar=0.0, pain=0.0, learn=True) -> dict:
         k = self.encode(x)
