@@ -31,6 +31,10 @@ Design choices (numbers in the sweep notes of the hand-off report):
     python3 roam_sim.py --noisy              # pessimistic realism knobs (see NOISY)
     python3 roam_sim.py --learn-every 3      # learn on every 3rd non-empty frame instead of on change
     python3 roam_sim.py --wander             # random short walks while searching (optional)
+    python3 roam_sim.py --learn together     # feed all three thirds to brain.see() (co-seen things teach
+                                             # each other): stronger chain, survives --layout loose, but
+                                             # the green-box control gains value (box test fails)
+    python3 roam_sim.py --layout loose       # random pair arrangement per seed, random search direction
     python3 roam_sim.py --real               # FlyWire wiring via self_reward.real_wiring()
 """
 
@@ -44,7 +48,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from self_reward import MBWiring, SelfRewardBrain, control, synthetic_wiring
-from sim_arena import COLOURS, N_BINS, OBJ_R, Arena, features_lcr_centre, object_mask
+from sim_arena import COLOURS, N_BINS, OBJ_R, Arena, Obj, features_lcr_centre, object_mask
 
 NAMES = list(COLOURS)
 CMDS = ("forward", "left", "right", "stop")
@@ -101,7 +105,13 @@ def sim_features(img, min_px=6):
 # =============================================================================== the loop
 @dataclass
 class LoopParams:
-    learn_on: str = "change"    # "change": learn only when the centre view changes; "every": every k-th frame
+    learn_mode: str = "sequence"  # "sequence": brain.step(centre third); "together": brain.see([L, C, R])
+    learn_on: str = "change"    # "change": learn only when the view changes; "every": every k-th frame
+    see_scope: str = "frame"    # parts vision: "frame" = all parts in view go to see(); "attended" = only the
+                                # group of touching/overlapping parts the dog attends to (best value, else centre)
+    group_gap: int = 6          # "attended": parts whose image columns are within this many px form one group
+    switch_ends: bool = False   # "attended": end the episode when attention moves to a different group
+    sig_share: float = 0.25     # together/change: hue bins with this share in some third = "a thing in view"
     learn_every: int = 1        # k for learn_on="every" (eating always learns)
     change_thr: float = 0.3     # "change": L1 distance between centre histograms that counts as a new view
     lost_ticks: int = 10        # centre empty this many frames in a row -> end_episode()
@@ -115,8 +125,8 @@ class LoopParams:
     ior_thr: float = 0.5        # ... "same view" = L1 histogram distance below this
     turn_away: tuple = (6, 12)  # after arriving: turn away this many ticks (interrupted by anything valued)
     eat_fwd: tuple = (6, 12)    # after eating: also walk away this many ticks (not interruptible)
-    search_dir: str = "left"    # search turns always go this way (a habit, like the flashcard steer)
-    leave_dir: str = "left"     # turn-away direction: "left" / "right" / "random"
+    search_dir: str = "left"    # search turns go this way; "random" = picked anew at each put-down
+    leave_dir: str = "search"   # turn-away direction: "search" (same as search_dir) / "left" / "right" / "random"
     stall_ticks: int = 8        # walking forward this long with the view not growing -> treat as a bump
     stall_rel: float = 0.04     # "not growing": every third's fill changed by less than this (relative)
     wander: bool = False        # optional: random short walks instead of pure search turns
@@ -153,16 +163,20 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
     st = stats if stats is not None else LoopStats()
     emit = on_event or (lambda e: None)
     bout, hard = [], False       # queued commands; hard = not interruptible by valued views
-    empty, seen_n, last_x = 0, 0, None
+    empty, seen_n, last_x, last_grp = 0, 0, None, None
     fwd_fills = []               # fills while walking toward something (vision-only stall check)
     ior = []                     # [(histogram, expiry tick)] views recently arrived at
 
+    search = p.search_dir if p.search_dir != "random" else ("left" if rng.random() < 0.5 else "right")
+
     def turn_cmd():
+        if p.leave_dir == "search":
+            return search
         return p.leave_dir if p.leave_dir != "random" else ("left" if rng.random() < 0.5 else "right")
 
-    def arrive(t, x, eaten):
+    def arrive(t, xs, eaten):
         st.arrivals += 1
-        ior.append((x.copy(), t + p.ior_ticks))
+        ior.extend((np.array(x, float), t + p.ior_ticks) for x in xs)
         tc = turn_cmd()
         seq = ["stop"] * p.hold_ticks + [tc] * int(rng.integers(*p.turn_away, endpoint=True))
         if eaten:
@@ -171,18 +185,54 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
 
     for t in range(n_ticks):
         img = body.frame()
-        feats, fills = features_fn(img)
+        out = features_fn(img)
+        feats, fills = out[0], out[1]
+        parts = out[2] if len(out) > 2 else None   # part-based vision: [{"x", "thirds", ...}]
         ate = bool(body.ate())
         su = sugar if ate else 0.0
         st.ticks += 1
         st.touches += int(ate)
         st.sugar += int(su > 0)
 
-        # ---- learning: continuous, on the centre view
+        # ---- learning: continuous
         r, x = None, feats[1]
         if x.sum() == 0 and ate:  # ate with nothing in the centre: use the fullest third
             x = feats[int(np.argmax(fills))]
-        if learn:
+        dop = [0.0, 0.0]
+        if learn and (p.learn_mode == "together" or parts is not None):
+            # all views (the three thirds, or the parts vision found) go to brain.see(): things in
+            # view TOGETHER teach each other (glances a -> b -> a); see() skips empty frames and ends
+            # the episode itself after `lost_ticks` empty frames in a row.
+            if parts is not None and p.see_scope == "attended" and parts:
+                grp = attended_group(parts, brain, p.group_gap)
+                views = [pp["x"] for pp in grp]
+                gsig = frozenset(pp["bin"] for pp in grp)
+                if p.switch_ends and last_grp is not None and gsig != last_grp and brain.prev is not None:
+                    brain.end_episode()
+                    st.episodes += 1
+                last_grp = gsig
+            else:
+                views = [pp["x"] for pp in parts] if parts is not None else feats
+            nonempty = [f for f in views if f.sum() > 0]
+            if nonempty:
+                seen_n += 1
+                sig = frozenset(int(i) for f in nonempty for i in np.flatnonzero(f >= p.sig_share))
+                due = (sig != last_x) if p.learn_on == "change" else (seen_n - 1) % p.learn_every == 0
+                if su > 0 or due:
+                    last_x = sig
+                    outs = brain.see(nonempty, sugar=su, rng=rng, patience=p.lost_ticks)
+                    if outs:
+                        r = outs[-1]
+                        st.steps += len(outs)
+                        dop = [sum(max(o["dopamine_innate"], 0.0) for o in outs),
+                               sum(max(o["dopamine_self"], 0.0) for o in outs)]
+            else:
+                before = brain.prev is not None
+                brain.see([], patience=p.lost_ticks)
+                if before and brain.prev is None:
+                    st.episodes += 1
+                    last_x = None
+        elif learn:
             if x.sum() > 0:
                 empty = 0
                 seen_n += 1
@@ -194,8 +244,7 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
                     last_x = x
                     r = brain.step(x, sugar=su)
                     st.steps += 1
-                    st.dop_innate += max(r["dopamine_innate"], 0.0)
-                    st.dop_self += max(r["dopamine_self"], 0.0)
+                    dop = [max(r["dopamine_innate"], 0.0), max(r["dopamine_self"], 0.0)]
             else:
                 empty += 1
                 if empty == p.lost_ticks:
@@ -203,15 +252,30 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
                     last_x = None
                     st.episodes += 1
 
+        st.dop_innate += dop[0]
+        st.dop_self += dop[1]
+
         # ---- steering
         ior = [(h, e) for h, e in ior if e > t]
-        seen = [f.sum() > 0 and not any(np.abs(f - h).sum() < p.ior_thr for h, _ in ior) for f in feats]
-        vals = [float(brain.value(f)) if s else -1.0 for f, s in zip(feats, seen)]
+        inhibited = lambda f: any(np.abs(f - h).sum() < p.ior_thr for h, _ in ior)
+        if parts is not None:  # value of each third = its best (not inhibited) part
+            for pp in parts:
+                pp["value"] = -1.0 if inhibited(pp["x"]) else float(brain.value(pp["x"]))
+            vals = [max([pp["value"] for pp in parts if pp["thirds"][i]], default=-1.0) for i in range(3)]
+        else:
+            seen = [f.sum() > 0 and not inhibited(f) for f in feats]
+            vals = [float(brain.value(f)) if s else -1.0 for f, s in zip(feats, seen)]
         best = int(np.argmax(vals))
-        st.vmax = max(st.vmax, vals[best])
+        st.vmax = max(st.vmax, vals[best], getattr(brain, "v_peak", 0.0) if learn else 0.0)
         valued = vals[best] >= max(p.floor, p.rel_floor * st.vmax)
+
+        def here(i):  # what to inhibit after arriving: everything in third i
+            if parts is None:
+                return [feats[i]] if feats[i].sum() > 0 else []
+            return [pp["x"] for pp in parts if pp["thirds"][i]]
+
         if ate:
-            bout, hard = arrive(t, x, True), True
+            bout, hard = arrive(t, here(1) or [x], True), True
         elif bout and not hard and valued:
             bout = []  # a turn-away or random walk is interrupted by anything valued
         if bout:
@@ -219,8 +283,9 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
             if not bout:
                 hard = False
         elif valued:
-            if fills[best] * feats[best].max() > p.stop_frac:
-                bout, hard = ["forward"] * p.touch_ticks + arrive(t, feats[best], False), True
+            share = 1.0 if parts is not None else feats[best].max()  # parts: nested things count as one
+            if fills[best] * share > p.stop_frac:
+                bout, hard = ["forward"] * p.touch_ticks + arrive(t, here(best), False), True
                 cmd = bout.pop(0)
             elif vals[1] * p.margin >= vals[best]:
                 cmd = "forward"
@@ -228,12 +293,12 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
                 if len(fwd_fills) > p.stall_ticks:
                     a0, a1 = fwd_fills[-p.stall_ticks - 1], fwd_fills[-1]
                     if np.all(np.abs(a1 - a0) <= p.stall_rel * np.maximum(a0, 0.02)):
-                        bout, hard = arrive(t, feats[best], False), True  # pushing against something
+                        bout, hard = arrive(t, here(best), False), True  # pushing against something
                         cmd = bout.pop(0)
             else:
                 cmd = "left" if best == 0 else "right"
         else:
-            cmd = p.search_dir
+            cmd = search
             if p.wander and rng.random() < p.wander_p:
                 bout, hard = ["forward"] * int(rng.integers(4, 15)), False
                 cmd = bout.pop(0)
@@ -241,7 +306,7 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
             fwd_fills = []
         body.send(cmd)
         emit({"kind": "tick", "img": img, "cmd": cmd, "vals": vals, "ate": ate, "sugar": su,
-              "step": r, "learned": r is not None})
+              "step": r, "learned": r is not None, "dop": dop, "parts": parts})
         if stop_when is not None and stop_when():
             break
     return st
@@ -281,8 +346,11 @@ class SimBody(Body):
     def setup(self, objects, pose, pose_noise=(0.05, 0.15)):
         a = self.arena
         a.objects = []
-        for n, x, y in objects:
-            a.add(n, x, y)
+        for o in objects:  # (name, x, y) or (name, x, y, radius, rgb); list containers BEFORE contents
+            if len(o) == 3:
+                a.add(*o)
+            else:
+                a.objects.append(Obj(o[0], tuple(o[4]), o[1], o[2], o[3]))
         x, y, h = pose
         a.pose(x + self.rng.normal(0, pose_noise[0]), y + self.rng.normal(0, pose_noise[0]),
                h + self.rng.normal(0, pose_noise[1]))
@@ -303,13 +371,18 @@ class SimBody(Body):
             self._move(cmd)
 
     def ate(self):
-        d = self.dist("apple")
-        if d is None:
+        a = self.arena
+        food = next((o for o in a.objects if o.name == "apple"), None)
+        if food is None:
             return False
-        if self.armed and d < self.EAT_DIST:
+        d = float(np.hypot(food.x - a.x, food.y - a.y))
+        # touching = at the rim of whatever the apple sits in (bowl) or of the apple itself
+        outer = max(o.r for o in a.objects if np.hypot(o.x - food.x, o.y - food.y) < 0.01)
+        eat = max(self.EAT_DIST, outer + self.DOG_R + 0.05)
+        if self.armed and d < eat:
             self.armed = False
             return True
-        if d > self.REARM_DIST:
+        if d > eat + (self.REARM_DIST - self.EAT_DIST):
             self.armed = True
         return False
 
@@ -332,6 +405,15 @@ class SimBody(Body):
         a = self.arena
         return (a.x, a.y, a.heading), [(o.name, o.x, o.y) for o in a.objects]
 
+    def truth_full(self):
+        """[(name, x, y, radius, inside)]: `inside` = name of the larger object it sits in, or None."""
+        ob = self.arena.objects
+        out = []
+        for o in ob:
+            cont = [c for c in ob if c is not o and c.r > o.r and np.hypot(c.x - o.x, c.y - o.y) < c.r - o.r + 1e-6]
+            out.append((o.name, o.x, o.y, o.r, min(cont, key=lambda c: c.r).name if cont else None))
+        return out
+
 
 # =============================================================================== stages
 # One 2.5 m x 2.5 m arena, rearranged between stages. y is "away from where the dog is put down".
@@ -341,7 +423,7 @@ def _aim(pos, target, offset):
 
 
 def make_stages(n_feed=3, feed_ticks=200, n_A=3, A_ticks=400, n_B=3, B_ticks=400, sep=0.22, wall_y=0.95,
-                box=(-0.85, -0.6), aim_offset=0.6):
+                box=(-0.85, -0.6), aim_offset=0.6, layout="tuned", seed=0, box_min=0.9):
     """The arena rearrangements, in order. Each entry is one put-down: (key, objects, dog pose, ticks).
 
     food: the apple is moved to a new spot each time and the dog is put down nose-to-apple (0.18 m).
@@ -350,6 +432,8 @@ def make_stages(n_feed=3, feed_ticks=200, n_A=3, A_ticks=400, n_B=3, B_ticks=400
           facing a little to the right of the bowl.
     B:    the same spot now holds card (right) and bowl (left): left sweeps go card -> bowl.
           The green box stands alone in a corner (control)."""
+    if layout == "loose":
+        return _loose_stages(n_feed, feed_ticks, n_A, A_ticks, n_B, B_ticks, seed, box_min)
     P = np.pi / 2
     spots = ((0.0, -0.4), (0.55, -0.1), (-0.5, -0.2))
     apple_spots = ((0.0, 0.6, P), (0.6, -0.3, P + 0.6), (-0.3, 0.3, -0.4))
@@ -363,6 +447,42 @@ def make_stages(n_feed=3, feed_ticks=200, n_A=3, A_ticks=400, n_B=3, B_ticks=400
     for i in range(n_B):
         st.append(("B", [("card", sep, wall_y), ("bowl", -sep, wall_y), ("box", *box)],
                    _aim(spots[i % 3], (sep, wall_y), aim_offset), B_ticks))
+    return st
+
+
+def _loose_stages(n_feed, feed_ticks, n_A, A_ticks, n_B, B_ticks, seed, box_min=0.9):
+    """Relaxed scaffolding: nothing tuned to the search-turn direction. Per seed, the pair (apple+bowl,
+    later card+bowl, same spot) stands anywhere in the arena, 0.30-0.45 m apart in a random
+    orientation (so either may be on the left); the box stands >= 0.9 m away. Each put-down is at a
+    random spot >= 0.8 m from the pair, facing the pair +- 45 deg. Food: random apple spot, nose-to-apple."""
+    g = np.random.default_rng(1000 + seed)
+    lim = 1.25 - 0.3
+    u = lambda: g.uniform(-lim, lim)
+    c = np.array([g.uniform(-0.6, 0.6), g.uniform(-0.6, 0.6)])
+    ang, d = g.uniform(0, 2 * np.pi), g.uniform(0.15, 0.225)
+    off = d * np.array([np.cos(ang), np.sin(ang)])
+    p1, p2 = c + off, c - off
+    while True:
+        box = np.array([u(), u()])
+        if np.linalg.norm(box - c) > box_min:
+            break
+
+    def put(objs, ticks):
+        while True:
+            pos = np.array([u(), u()])
+            if np.linalg.norm(pos - c) > 0.8 and all(np.hypot(o[1] - pos[0], o[2] - pos[1]) > 0.35 for o in objs):
+                break
+        h = float(np.arctan2(*(c - pos)[::-1]) + g.uniform(-0.8, 0.8))
+        return (objs, (pos[0], pos[1], h), ticks)
+
+    st = []
+    for _ in range(n_feed):
+        ax, ay, h = u(), u(), g.uniform(0, 2 * np.pi)
+        st.append(("food", [("apple", ax, ay)], (ax - 0.18 * np.cos(h), ay - 0.18 * np.sin(h), h), feed_ticks))
+    for _ in range(n_A):
+        st.append(("A",) + put([("bowl", *p1), ("apple", *p2)], A_ticks))
+    for _ in range(n_B):
+        st.append(("B",) + put([("card", *p2), ("bowl", *p1), ("box", *box)], B_ticks))
     return st
 
 
@@ -380,7 +500,7 @@ def value_readout(brain, ro_arena):
 
 
 def run_roam(wiring: MBWiring, seed=0, variant="strict", on_event=None, realism: Realism = DEFAULT,
-             params: LoopParams = None, brain_kw=None, stages=None, ticks_scale=1.0):
+             params: LoopParams = None, brain_kw=None, stages=None, ticks_scale=1.0, layout="tuned", stage_kw=None):
     """Run the whole continuous protocol once. Returns a results dict (values per stage, sugar,
     tests, dopamine split, ticks). on_event(dict) gets every tick (with ground truth for replays)."""
     assert variant in ("strict", "natural")
@@ -410,7 +530,7 @@ def run_roam(wiring: MBWiring, seed=0, variant="strict", on_event=None, realism:
         body.setup(objects, pose)
         emit({"kind": "stage", "stage": name, "brain": brain})
 
-    for name, objs, pose, ticks in (stages or make_stages()):
+    for name, objs, pose, ticks in (stages or make_stages(layout=layout, seed=seed, **(stage_kw or {}))):
         pick_up(name, objs, pose)
         s0 = stats.sugar
         give = 1.0 if (variant == "natural" or name == "food") else 0.0
@@ -478,11 +598,11 @@ REPLAY_EVERY = 2        # keep every 2nd tick
 MAX_FRAMES = 2600       # per panel, hard cap
 
 
-def rle_labels(img):
-    """Camera frame -> run-length string of colour labels (0 = background, 1.. = object colours).
+def rle_labels(img, palette=None):
+    """Camera frame -> run-length string of colour labels (0 = background, 1.. = palette colours, <= 9).
     Pixel noise is dropped (the replay shows what the features see), size ~ a few hundred bytes."""
     m = object_mask(img)
-    cols = np.array([COLOURS[n] for n in NAMES])
+    cols = np.array(palette if palette is not None else [COLOURS[n] for n in NAMES])
     lab = np.zeros(img.shape[:2], np.int8)
     if m.any():
         d = ((img[m][:, None, :] - cols[None]) ** 2).sum(-1)
@@ -494,7 +614,7 @@ def rle_labels(img):
     return "".join(f"{f[s]}{np.base_repr(L, 36)}." for s, L in zip(starts, lens))
 
 
-def record(wiring, seed, variant, realism, params, brain_kw):
+def record(wiring, seed, variant, realism, params, brain_kw, layout="tuned"):
     """Run once and keep a subsampled, JSON-friendly frame list (ground truth used for drawing only)."""
     frames, ro = [], Arena(seed=99)
     cur = {"brain": None, "pl": -1, "i": 0, "di": 0.0, "ds": 0.0, "ate": 0, "v": None, "vt": -999}
@@ -525,14 +645,32 @@ def record(wiring, seed, variant, realism, params, brain_kw):
                        "su": e["sugar_total"], "a": cur["ate"]})
         cur.update(di=0.0, ds=0.0, ate=0)
 
-    res = run_roam(wiring, seed, variant, on_event=on_event, realism=realism, params=params, brain_kw=brain_kw)
+    res = run_roam(wiring, seed, variant, on_event=on_event, realism=realism, params=params, brain_kw=brain_kw,
+                   layout=layout)
     return frames, res
 
 
-def write_replay(path, wiring, seed, variant, realism, params, brain_kw):
+def roam_captions(variant):
+    return {
+        "food": "Stages 1-2. We put the dog down with its nose at the apple. Touching the apple gives sugar: the only "
+                "reward we give. From then on it drives itself: it searches, walks to whatever it values, touches it, "
+                "turns away, and learns from every frame.",
+        "A": "Stage 3, room A. People put a red bowl right next to the apple. When the dog turns to look for food it "
+             "sweeps past the bowl just before it finds the apple, so the brain's own dopamine for the apple can teach "
+             "it that the bowl is good." + (" Strict version: the apple no longer gives sugar." if variant == "strict"
+                                            else " Natural version: eating the apple still gives sugar."),
+        "B": "Stage 4, room B. No apple anywhere. A blue card next to the bowl, a green box alone in the corner. Any "
+             "value the card gains comes from the brain's own dopamine. The box is the control.",
+        "card_test": "Stage 5, test. The blue card on one side, a yellow cup it has never seen on the other. Learning "
+                     "stays on. Does it walk to the card?",
+        "box_test": "Stage 5, second test. The green box against the yellow cup. Neither was ever valued, so it should "
+                    "keep searching and approach neither."}
+
+
+def write_replay(path, wiring, seed, variant, realism, params, brain_kw, layout="tuned"):
     runs = []
     for lab, w in (("Self-reward ON", wiring), ("Feedback cut", control(wiring, "no_feedback"))):
-        fr, res = record(w, seed, variant, realism, params, brain_kw)
+        fr, res = record(w, seed, variant, realism, params, brain_kw, layout)
         runs.append({"label": lab, "frames": fr, "res": {
             "card": res["tests"]["card_test"], "box": res["tests"]["box_test"],
             "values": res["values"]}})
@@ -558,7 +696,7 @@ def write_replay(path, wiring, seed, variant, realism, params, brain_kw):
             "W": 96, "H": 24, "seed": seed, "variant": variant, "wiring": wiring.source,
             "half": 1.25, "objR": OBJ_R, "vmax": round(max(allv) * 1.1 + 1e-6, 4),
             "dmax": round(max(alld) * 1.1 + 1e-6, 4), "thr": round(0.25 * max(max(allv), 1e-6), 4),
-            "titles": TITLES,
+            "titles": TITLES, "captions": roam_captions(variant),
             "runs": runs}
     blob = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
     html = TEMPLATE.replace("/*__DATA__*/null", blob)
@@ -633,23 +771,18 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline:2px so
 const D = /*__DATA__*/null;
 const NF = D.runs[0].frames.length;
 const rgb = i => "rgb(" + D.colours[i].join(",") + ")";
-const CAPTION = {
-  food: "Stages 1-2. We put the dog down with its nose at the apple. Touching the apple gives sugar: the only reward we give. From then on it drives itself: it searches, walks to whatever it values, touches it, turns away, and learns from every frame.",
-  A: "Stage 3, room A. People put a red bowl right next to the apple. When the dog turns to look for food it sweeps past the bowl just before it finds the apple, so the brain's own dopamine for the apple can teach it that the bowl is good." +
-     (D.variant === "strict" ? " Strict version: the apple no longer gives sugar." : " Natural version: eating the apple still gives sugar."),
-  B: "Stage 4, room B. No apple anywhere. A blue card next to the bowl, a green box alone in the corner. Any value the card gains comes from the brain's own dopamine. The box is the control.",
-  card_test: "Stage 5, test. The blue card on one side, a yellow cup it has never seen on the other. Learning stays on. Does it walk to the card?",
-  box_test: "Stage 5, second test. The green box against the yellow cup. Neither was ever valued, so it should keep searching and approach neither."
-};
+const CAPTION = D.captions;
+const OBC = D.objColours || D.colours, OBN = D.objNames || D.names;
+const orgb = i => "rgb(" + OBC[i].join(",") + ")";
 document.getElementById("meta").textContent = D.wiring + " wiring, seed " + D.seed + ", " + D.variant + " reward variant";
 document.getElementById("note").textContent =
-  "Top-down view: the arena is 2.5 m square; the dog is the triangle, its recent trail the line. The camera strip is what the features see (pixel noise removed). " +
+  "Top-down view: the arena is " + (2 * D.half).toFixed(1) + " m square; the dog is the triangle, its recent trail the line. The camera strip is what the features see (pixel noise removed). " +
   "Dopamine bars: orange = given by us (sugar), blue = made by the brain itself, same scale in both panels. " +
   "Value bars: each object seen alone at 0.5 m. \"Things it values\" counts objects above " + D.thr.toFixed(3) +
-  " (dashed line; 25% of the largest value in the replay). Every " + "2nd tick is shown; time is subsampled further if long.";
+  " (dashed line; " + (D.thrNote || "25% of the largest value in the replay") + "). Every " + "2nd tick is shown; time is subsampled further if long.";
 
 // ---- camera frames: RLE label strings -> canvases (cached)
-const PAL = [null].concat(D.colours);
+const PAL = [null].concat(OBC);
 function decode(s) {
   const out = new Uint8Array(D.W * D.H); let p = 0;
   s.split(".").forEach(tok => { if (!tok) return; const v = +tok[0], n = parseInt(tok.slice(1), 36); out.fill(v, p, p + n); p += n; });
@@ -714,10 +847,18 @@ function drawRoom(p, fi) {
   const mx = x => ox + x * sc, my = y => oy - y * sc;
   g.fillStyle = C.floor; g.fillRect(mx(-H), my(H), 2 * H * sc, 2 * H * sc);
   g.strokeStyle = C.muted; g.lineWidth = 2; g.strokeRect(mx(-H), my(H), 2 * H * sc, 2 * H * sc);
-  f.ob.forEach(o => {
-    g.beginPath(); g.arc(mx(o[1]), my(o[2]), D.objR * sc, 0, 7); g.fillStyle = rgb(o[0]); g.fill();
+  if (f.st === "train") {  // reward training: a photo montage, not a room
+    txt(g, "Photo " + (f.ti + 1) + ": " + OBN[f.tn] + (f.ts ? "  +  SUGAR" : "  (no sugar)"), w / 2, h / 2 - 10,
+        f.ts ? C.innate : C.muted, "center", 18, true);
+    txt(g, "apple value so far: " + f.v[0].toFixed(3), w / 2, h / 2 + 18, C.text, "center", 14);
+    return;
+  }
+  f.ob.slice().sort((a, b) => (b[3] || D.objR) - (a[3] || D.objR)).forEach(o => {  // big (containers) first
+    const R = (o[3] || D.objR) * sc;
+    g.beginPath(); g.arc(mx(o[1]), my(o[2]), R, 0, 7); g.fillStyle = orgb(o[0]); g.fill();
     g.lineWidth = 1.5; g.strokeStyle = C.text; g.stroke();
-    txt(g, D.names[o[0]], mx(o[1]), my(o[2]) - D.objR * sc - 9, C.text, "center", 12, true);
+    if (!o[4]) txt(g, OBN[o[0]], mx(o[1]), my(o[2]) - R - 9, C.text, "center", 12, true);
+    else txt(g, OBN[o[0]] + " in " + o[4], mx(o[1]), my(o[2]) + R + 18, C.muted, "center", 11);
   });
   const fr = p.run.frames, t0 = Math.max(f._t0, fi - 400);
   g.beginPath();
@@ -768,6 +909,7 @@ function drawBars(p, fi) {
   g.strokeStyle = C.text; g.setLineDash([4, 3]); g.lineWidth = 1.5; g.beginPath(); g.moveTo(tx, 0); g.lineTo(tx, h); g.stroke(); g.setLineDash([]);
 }
 function resultText(p, st) {
+  if (p.run.results) return p.run.results[st] || "";
   const r = p.run.res, t = st === "card_test" ? r.card : r.box;
   if (st === "card_test") return t.first ? (t.reached ? "Went to the card." : "Went to the " + t.first + " (the wrong one).") : "Approached neither within the time limit.";
   return t.first ? ("Approached the " + t.first + ".") : "Approached neither (kept searching).";
@@ -780,7 +922,7 @@ function render(i) {
     const f = p.run.frames[fi];
     p.su.textContent = f.su; p.tv.textContent = f.v.filter(x => x > D.thr).length;
     const end = fi === NF - 1 || p.run.frames[fi + 1].st !== f.st || f.hold;
-    p.res.textContent = (f.st.endsWith("_test") && end) ? resultText(p, f.st) : "";
+    p.res.textContent = ((D.testStages || ["card_test", "box_test"]).includes(f.st) && end) ? resultText(p, f.st) : "";
   });
   const st = panels[0].run.frames[fi].st;
   const cap = document.getElementById("caption");
@@ -823,14 +965,489 @@ applyTheme();
 """
 
 
+# =============================================================================== walk story
+# The dog is trained on apple views with sugar (reward training), then put down in rooms and WALKS.
+# Things are NESTED (apple in a bowl, bowl on a mat) and vision splits the view into PARTS, so
+# "apple in bowl" is two things seen together; brain.see(parts) lets them teach each other.
+WALK = {  # name: (rgb, radius m)
+    "apple": ((0.9, 0.1, 0.9), 0.07), "bowl": ((0.9, 0.1, 0.1), 0.18), "mat": ((0.1, 0.1, 0.9), 0.32),
+    "orange": ((1.0, 0.5, 0.0), 0.07), "cup": ((0.9, 0.9, 0.1), 0.12), "box": ((0.1, 0.9, 0.1), 0.10),
+}
+NEUTRAL = {"block": ((0.1, 0.9, 0.9), 0.10), "plum": ((0.5, 0.1, 0.9), 0.08)}  # reward-training contrast only
+WALK_NAMES = list(WALK)
+WALK_HALF = 1.6   # room half-size (3.2 m square)
+
+
+def wobj(name, x, y):
+    rgb, r = {**WALK, **NEUTRAL}[name]
+    return (name, float(x), float(y), r, rgb)
+
+
+def _hue_bins(px, n_bins=N_BINS):
+    r, g, b = px.T
+    mx, mn = px.max(-1), px.min(-1)
+    d = np.maximum(mx - mn, 1e-9)
+    h = np.where(mx == r, ((g - b) / d) % 6, np.where(mx == g, (b - r) / d + 2, (r - g) / d + 4)) / 6
+    return np.round(h * n_bins).astype(int) % n_bins
+
+
+def walk_parts(img, min_px=6):
+    """Part-based vision (no ground truth): saturated pixels (3x3-eroded mask, as sim_features) are split
+    into connected regions of the same hue bin. Each part: {"x": 12-bin hue histogram, "bin": dominant
+    bin, "thirds": [L, C, R] it covers (>= 3 px), "third": third of its centroid, "size": pixel fraction}.
+    Returns (per-third combined histograms, per-third fill, parts) -- the 3-tuple brain_loop accepts."""
+    from scipy import ndimage
+    m = object_mask(img)
+    e = m.copy()
+    e[1:-1, 1:-1] = (m[1:-1, 1:-1] & m[:-2, 1:-1] & m[2:, 1:-1] & m[1:-1, :-2] & m[1:-1, 2:]
+                     & m[:-2, :-2] & m[:-2, 2:] & m[2:, :-2] & m[2:, 2:])
+    e[0, :] = e[-1, :] = False
+    e[:, 0] = e[:, -1] = False
+    H, W = e.shape
+    parts = []
+    if e.sum() >= min_px:
+        bins = np.full(e.shape, -1)
+        bins[e] = _hue_bins(img[e])
+        for b in np.unique(bins[e]):
+            lab, n = ndimage.label(bins == b, structure=np.ones((3, 3)))
+            for k in range(1, n + 1):
+                ys, xs = np.nonzero(lab == k)
+                if len(xs) < min_px:
+                    continue
+                cnt = np.bincount(xs * 3 // W, minlength=3)
+                parts.append({"x": _hue_hist(img[ys, xs]), "bin": int(b), "thirds": [bool(c >= 3) for c in cnt],
+                              "third": int(np.mean(xs) * 3 // W), "size": len(xs) / (H * W),
+                              "x0": int(xs.min()), "x1": int(xs.max()), "cx": float(np.mean(xs) / W)})
+    feats, fills = [], []
+    for i in range(3):
+        ps = [p for p in parts if p["thirds"][i]]
+        feats.append(np.mean([p["x"] for p in ps], 0) if ps else np.zeros(N_BINS))
+        fills.append(float(m[:, i * W // 3:(i + 1) * W // 3].mean()) if ps else 0.0)
+    return feats, fills, parts
+
+
+def attended_group(parts, brain, gap=6):
+    """Group parts whose image column ranges overlap or nearly touch (nested or side-by-side things);
+    return the group holding the most valuable part, or (if nothing has value) the one nearest the
+    image centre. Uses only the image and the brain's own values."""
+    order = sorted(range(len(parts)), key=lambda i: parts[i]["x0"])
+    groups, cur, end = [], [], -10 ** 9
+    for i in order:
+        if cur and parts[i]["x0"] > end + gap:
+            groups.append(cur)
+            cur, end = [], -10 ** 9
+        cur.append(parts[i])
+        end = max(end, parts[i]["x1"])
+    groups.append(cur)
+    vals = [max(float(brain.value(pp["x"])) for pp in g_) for g_ in groups]
+    if max(vals) > 0.01:
+        return groups[int(np.argmax(vals))]
+    return min(groups, key=lambda g_: min(abs(pp["cx"] - 0.5) for pp in g_))
+
+
+def walk_value(brain, ro, name, dist=0.5, bearing=0.0):
+    """Value of `name` alone (largest part), seen at `dist` m and `bearing` rad (+ = left)."""
+    ro.objects = [Obj(name, *({**WALK, **NEUTRAL}[name][:1]), 0.0, 0.0, {**WALK, **NEUTRAL}[name][1])]
+    a = np.pi / 2 + bearing
+    ro.objects[0].x, ro.objects[0].y = dist * np.cos(a), dist * np.sin(a)
+    ro.pose(0.0, 0.0, np.pi / 2)
+    parts = walk_parts(ro.render())[2]
+    return float(brain.value(max(parts, key=lambda p: p["size"])["x"])) if parts else 0.0
+
+
+def walk_readout(brain, ro):
+    return {n: walk_value(brain, ro, n) for n in WALK_NAMES}
+
+
+def train_reward(brain, n=20, seed=0, contrast=0.5, emit=None, ro=None):
+    """Reward training: n varied photos of the apple, each WITH sugar (the only innate reward in the
+    strict story), plus about contrast*n unrewarded photos of neutral things that never appear later
+    (green box, cyan block). Apple at 0.35-2.2 m, bearing +-0.7 rad (so sometimes cut by the image edge),
+    random camera noise, brightness and background. Same part vision and brain.see(); each photo is
+    its own episode. Bowl, mat, orange and cup never appear here."""
+    g = np.random.default_rng(5000 + seed)
+    ar = Arena(seed=6000 + seed)
+    ro = ro or Arena(seed=7000 + seed)
+    emit = emit or (lambda e: None)
+    plan = ["apple"] * n + [str(g.choice(list(NEUTRAL))) for _ in range(int(round(contrast * n)))]
+    g.shuffle(plan)
+    for i, name in enumerate(plan):
+        ar.noise, ar.jitter, ar.bg = g.uniform(0.02, 0.08), g.uniform(0.03, 0.15), g.uniform(0.4, 0.7)
+        d, b = g.uniform(0.35, 2.2), g.uniform(-0.7, 0.7)
+        ar.objects = []
+        ar.pose(0.0, 0.0, np.pi / 2)
+        o = wobj(name, d * np.cos(np.pi / 2 + b), d * np.sin(np.pi / 2 + b))
+        ar.objects.append(Obj(o[0], o[4], o[1], o[2], o[3]))
+        img = ar.render()
+        parts = walk_parts(img)[2]
+        su = 1.0 if name == "apple" else 0.0
+        outs = brain.see([p["x"] for p in parts], sugar=su) if parts else []
+        brain.end_episode()
+        for p in parts:
+            p["value"] = float(brain.value(p["x"]))
+        emit({"kind": "train", "i": i, "name": name, "sugar": su, "img": img, "parts": parts,
+              "dist": d, "bearing": b, "apple_value": walk_value(brain, ro, "apple"),
+              "dop": [sum(max(o["dopamine_innate"], 0.0) for o in outs),
+                      sum(max(o["dopamine_self"], 0.0) for o in outs)]})
+
+
+def walk_loop_params(**kw):
+    """Loop settings for the walk story (part vision -> brain.see; random search direction)."""
+    return replace(LoopParams(), **{**WALK_PARAMS, **kw})
+
+
+WALK_PARAMS = dict(learn_mode="together", learn_on="every", learn_every=2, lost_ticks=10,
+                   search_dir="random", floor=0.015, rel_floor=0.05, see_scope="attended", switch_ends=True)
+# The journey: data-driven, one line per room. Positions are rooms.json coordinates (dog starts
+# near (0, 0) facing +y; free working area x in [-0.9, 0.9], y in [-0.3, 1.4]); the sim works in
+# coordinates shifted by ROOM_OFFSET so the room is centred on (0, 0). Furniture is NOT rendered
+# in this sim (flat floor); the room names only label the stages and pick the 3D scenery.
+# groups: (names, x, y) -- names nested, container first. "main" = the group the dog is put down near.
+ROOM_OFFSET = (0.0, 0.8)
+WALK_BRAIN_KW = {}  # the walk story uses the brain's own defaults (usage_rate 0.2, beta from the wiring)
+JOURNEY = {
+    "kitchen":     dict(say="an apple in a bowl", puts=3, ticks=250,
+                        groups=[(("bowl", "apple"), 0.55, 1.0), (("box",), -0.65, 0.35)]),
+    "living_room": dict(say="an apple next to an orange", puts=3, ticks=250,
+                        groups=[(("apple",), -0.45, 1.1), (("orange",), -0.29, 1.1), (("cup",), 0.65, 0.45)]),
+    "workshop":    dict(say="an orange in a bowl, no apple", puts=3, ticks=250,
+                        groups=[(("bowl", "orange"), 0.5, 1.15), (("box",), -0.6, 0.3)]),
+    "mat_room":    dict(say="an empty bowl on a blue mat", puts=3, ticks=250, room="patio",
+                        groups=[(("mat", "bowl"), -0.4, 1.15), (("cup",), 0.6, 0.5)]),
+}
+ROUTES = {  # which rooms, in order
+    "journey": ["kitchen", "living_room", "workshop"],     # default
+    "beside": ["kitchen", "living_room"],                  # orange only ever seen beside the apple
+    "inbowl": ["kitchen", "workshop"],                     # orange only ever seen in the (valued) bowl
+    "kitchen": ["kitchen"],                                # orange never seen before the test
+    "bowl_mat": ["kitchen", "mat_room"],                   # the earlier two-hop story
+}
+WALK_TESTS = (  # name, target group, other group (each group = nested names, container first)
+    ("headline", ("bowl", "orange"), ("cup",)),           # THE demo test: bowl with an orange vs a distractor
+    ("orange_vs_cup", ("orange",), ("cup",)),
+    ("orange_in_bowl_vs_orange_in_cup", ("bowl", "orange"), ("cup", "orange")),
+    ("bowl_vs_cup", ("bowl",), ("cup",)),
+    ("box_vs_cup", ("box",), ("cup",)),
+    ("mat_vs_cup", ("mat",), ("cup",)),
+)
+TEST_ROOM = "patio"
+WALK_TITLES = {"train": "Reward training: apple photos + sugar", "check": "Kitchen: does it walk to an apple?",
+               **{k: f"{v.get('room', k).replace('_', ' ').capitalize()}: {v['say']}" for k, v in JOURNEY.items()},
+               **{t[0]: "Test (patio, learning off): " + t[0].replace("_", " ") for t in WALK_TESTS},
+               "headline": "The test (new room, learning off): bowl with an orange vs a cup"}
+
+
+def run_walk(wiring: MBWiring, seed=0, variant="strict", on_event=None, realism: Realism = DEFAULT,
+             params: LoopParams = None, brain_kw=None, n_train=20, n_check=2, check_ticks=120,
+             route="journey", test_ticks=150, tests=WALK_TESTS, ticks_scale=1.0):
+    """Walk story: reward training, an apple check, the rooms of ROUTES[route] (the dog is put down and
+    walks), then tests with learning off. Returns {"values": {stage: {object: value}}, "tests": {name:
+    {"first": "target"|"other"|None, ...}}, "sugar": per room, "check_reached", "apple_views", "ticks",
+    "dop_after_train"}. on_event gets the events documented in WALK_EVENTS (top of file)."""
+    assert variant in ("strict", "natural")
+    p = params or walk_loop_params()
+    kw = dict(WALK_BRAIN_KW if brain_kw is None else brain_kw)
+    usage_rate = kw.pop("usage_rate", None)
+    brain = SelfRewardBrain(wiring, N_BINS, seed=seed, **kw)
+    if usage_rate is not None:
+        brain.usage_rate = usage_rate
+    body = SimBody(seed=seed, realism=realism, half=WALK_HALF)
+    ro = Arena(seed=10_000 + seed)
+    g = np.random.default_rng(3000 + seed)       # start poses, test sides (the experimenter)
+    rng = np.random.default_rng(seed + 31)        # the loop's own randomness
+    stats = LoopStats()
+    emit = on_event or (lambda e: None)
+    cur = {"stage": None, "test": None, "room": None}
+    out = {"variant": variant, "seed": seed, "route": route, "values": {"start": walk_readout(brain, ro)},
+           "sugar": {}, "tests": {}, "n_check": n_check}
+    ox, oy = ROOM_OFFSET
+
+    def ev(e):
+        pose, _ = body.truth()
+        e.update(stage=cur["stage"], room=cur["room"], test=cur["test"], pose=pose,
+                 objects=body.truth_full(), sugar_total=stats.sugar)
+        emit(e)
+
+    emit({"kind": "stage", "stage": "train", "brain": brain})
+    cur["stage"] = "train"
+    train_reward(brain, n_train, seed, emit=lambda e: emit({**e, "stage": "train"}), ro=ro)
+    out["values"]["train"] = walk_readout(brain, ro)
+    out["apple_views"] = {k: walk_value(brain, ro, "apple", d, b) for k, d, b in
+                          (("near", 0.4, 0.0), ("far", 1.8, 0.0), ("left", 0.9, 0.4), ("right", 0.9, -0.4))}
+    emit({"kind": "values", "stage": "train", "values": out["values"]["train"]})
+    d0 = (stats.dop_innate, stats.dop_self)
+
+    def put_down(stage, room, groups, pose):
+        """groups in rooms.json coordinates; pose in sim coordinates."""
+        objs = [wobj(n, x - ox, y - oy) for names, x, y in groups for n in names]
+        brain.end_episode()  # lifted: nothing follows
+        if room != cur["room"]:
+            emit({"kind": "room", "room": room, "stage": stage, "offset": list(ROOM_OFFSET),
+                  "layout": [{"names": list(nm), "x": x, "y": y} for nm, x, y in groups]})
+        cur["stage"], cur["room"] = stage, room
+        body.setup(objs, pose, pose_noise=(0.0, 0.0))
+        emit({"kind": "stage", "stage": stage, "brain": brain})
+        emit({"kind": "putdown", "stage": stage, "room": room, "pose": body.truth()[0],
+              "objects": body.truth_full()})
+
+    def start_near(target):  # random start 1.0-1.7 m from the target, heading off by 0.3-180 deg either way
+        tx, ty = target[0] - ox, target[1] - oy
+        while True:
+            x, y = g.uniform(-1.3, 1.3), g.uniform(-1.4, 0.3)
+            if 1.0 <= np.hypot(tx - x, ty - y) <= 1.7:
+                break
+        h = np.arctan2(ty - y, tx - x) + g.choice([-1, 1]) * g.uniform(0.3, np.pi)  # sometimes facing away
+        return (x, y, h)
+
+    give = 1.0 if variant == "natural" else 0.0
+    # ---- an apple on the kitchen floor, roughly ahead: does it walk to it?
+    reached = 0
+    for _ in range(n_check):
+        d, b = g.uniform(0.9, 1.3), g.uniform(-0.35, 0.35)
+        put_down("check", "kitchen", [(("apple",), -d * np.sin(b), d * np.cos(b))], (0.0, -oy, np.pi / 2 + g.normal(0, 0.1)))
+        t0 = stats.touches
+        brain_loop(body, brain, walk_parts, int(check_ticks * ticks_scale), on_event=ev, sugar=give, params=p,
+                   rng=rng, stats=stats, stop_when=lambda: stats.touches > t0)
+        reached += stats.touches > t0
+    out["check_reached"] = reached
+    out["values"]["check"] = walk_readout(brain, ro)
+    emit({"kind": "values", "stage": "check", "values": out["values"]["check"]})
+    # ---- the rooms
+    for key in ROUTES[route] if isinstance(route, str) else route:
+        rm = JOURNEY[key]
+        s0 = stats.sugar
+        main = rm["groups"][0]
+        for _ in range(rm["puts"]):
+            put_down(key, rm.get("room", key), rm["groups"], start_near(main[1:]))
+            brain_loop(body, brain, walk_parts, int(rm["ticks"] * ticks_scale), on_event=ev, sugar=give, params=p,
+                       rng=rng, stats=stats)
+        out["sugar"][key] = stats.sugar - s0
+        out["values"][key] = walk_readout(brain, ro)
+        emit({"kind": "values", "stage": key, "values": out["values"][key]})
+    di, ds = stats.dop_innate - d0[0], stats.dop_self - d0[1]
+    out["dop_after_train"] = {"innate": di, "self": ds, "self_frac": ds / max(di + ds, 1e-12)}
+    # ---- tests, learning OFF; random side and independent random distances (sim coordinates)
+    for tname, tgt, oth in tests:
+        side = g.choice([-1, 1])
+        pos_t = (side * g.uniform(0.35, 0.5), -oy + g.uniform(1.0, 1.4))
+        pos_o = (-side * g.uniform(0.35, 0.5), -oy + g.uniform(1.0, 1.4))
+        cur["test"] = tname
+        put_down(tname, TEST_ROOM, [(tgt, pos_t[0] + ox, pos_t[1] + oy), (oth, pos_o[0] + ox, pos_o[1] + oy)],
+                 (0.0, -oy, np.pi / 2 + g.normal(0, 0.1)))
+        first = {"hit": None}
+        r_t = WALK[tgt[0]][1] + SimBody.DOG_R + 0.08
+        r_o = WALK[oth[0]][1] + SimBody.DOG_R + 0.08
+
+        def check():
+            x, y, _ = body.truth()[0]
+            if np.hypot(x - pos_t[0], y - pos_t[1]) < r_t:
+                first["hit"] = "target"
+            elif np.hypot(x - pos_o[0], y - pos_o[1]) < r_o:
+                first["hit"] = "other"
+            return first["hit"] is not None
+
+        brain_loop(body, brain, walk_parts, test_ticks, on_event=ev, learn=False, sugar=0.0, params=p,
+                   rng=rng, stats=stats, stop_when=check)
+        res = {"first": first["hit"], "target": "+".join(tgt), "other": "+".join(oth), "side": int(side)}
+        out["tests"][tname] = res
+        emit({"kind": "test_result", "test": tname, **res})
+        cur["test"] = None
+    out["ticks"] = stats.ticks
+    out["sugar_total"] = stats.sugar
+    return out
+
+
+def summarise_walk(label, runs, show_head=False):
+    n = len(runs)
+    if show_head:
+        print(f"{'':<24}{'after':<12}" + "".join(f"{x:>8}" for x in WALK_NAMES))
+    for c in [k for k in runs[0]["values"] if k != "start"]:
+        v = {k: np.mean([r["values"][c][k] for r in runs]) for k in WALK_NAMES}
+        print(f"{label if c == 'train' else '':<24}{c[:11]:<12}" + "".join(f"{v[k]:>8.3f}" for k in WALK_NAMES))
+    chk = sum(r["check_reached"] for r in runs)
+    sug = np.mean([r["sugar_total"] for r in runs])
+    fr = np.mean([r["dop_after_train"]["self_frac"] for r in runs])
+    print(f"{'':<24}walked to the apple in the check {chk}/{n * runs[0]['n_check']} | sugar after training "
+          f"{sug:.1f}/run | dopamine after training {100 * fr:.0f}% from itself | ticks "
+          f"{np.mean([r['ticks'] for r in runs]):.0f}")
+    for k in runs[0]["tests"]:
+        a = sum(r["tests"][k]["first"] == "target" for r in runs)
+        b = sum(r["tests"][k]["first"] == "other" for r in runs)
+        t0 = runs[0]["tests"][k]
+        print(f"{'':<24}test {k:<34} went to {t0['target']:<12} {a:>2}/{n}   to {t0['other']:<11} {b:>2}/{n}"
+              f"   neither {n - a - b:>2}/{n}")
+
+
+REPLAY_TESTS = ("headline",)  # the other tests are reported as numbers, not shown as demo steps
+
+
+def walk_captions(variant, route):
+    rooms = ROUTES[route] if isinstance(route, str) else route
+    c = {"train": "Reward training. Photos of an apple (near, far, left, right, different light), each one paired "
+                  "with sugar, plus a few photos of other things without sugar. This is the only time we ever give "
+                  "it a reward" + (" in this version." if variant == "strict" else "; in this version eating an "
+                                   "apple later also gives sugar."),
+         "check": "Kitchen. An apple on the floor. Nobody steers the dog: it walks to the apple because the brain "
+                  "now predicts reward when it sees one." + (" No sugar this time." if variant == "strict" else "")}
+    say = {"kitchen": "The apple sits in a red bowl. Walking up to it, the dog sees apple and bowl together; the apple "
+                      "makes the brain fire its own dopamine, and that teaches it the bowl is good too.",
+           "living_room": "An orange sits right next to an apple. The orange was never rewarded, but it keeps being "
+                          "seen together with something the brain already values.",
+           "workshop": "No apple at all: an orange in the red bowl. The bowl's learned value (from the kitchen) can "
+                       "now teach the orange.",
+           "mat_room": "The empty bowl stands on a blue mat. No apple. The mat can only gain value from the bowl."}
+    for k in rooms:
+        c[k] = say.get(k, JOURNEY[k]["say"]) + (" A cup or box stands elsewhere in the room as a distractor; "
+                                                "it is never seen together with the valued things.")
+    tests = {"headline": "THE TEST, in a new room (patio), learning off: a bowl with an orange in it on one side, "
+                         "a cup on the other. No apple anywhere, and the orange was never rewarded. Does it walk "
+                         "to the bowl with the orange?",
+             "orange_vs_cup": "Test (learning off): an orange on one side, a cup on the other. We never rewarded "
+                              "the orange. Does it walk to the orange?",
+             "orange_in_bowl_vs_orange_in_cup": "Test: an orange in a bowl vs an orange in a cup. Same orange in "
+                                                "both, so only the container can decide.",
+             "bowl_vs_cup": "Test: an empty bowl vs a cup.",
+             "box_vs_cup": "Control test: the box and the cup were both in the rooms but never next to anything it "
+                           "liked. It should approach neither.",
+             "mat_vs_cup": "Control test: a mat (never seen on this route, or seen under the bowl) vs a cup."}
+    c.update(tests)
+    return c
+
+
+def record_walk(wiring, seed, variant, realism, params, brain_kw, route="journey", n_train=20):
+    pal_names = WALK_NAMES + list(NEUTRAL)
+    pal = [{**WALK, **NEUTRAL}[n][0] for n in pal_names]
+    frames, ro = [], Arena(seed=99)
+    cur = {"brain": None, "pl": -1, "i": 0, "di": 0.0, "ds": 0.0, "ate": 0, "v": None, "vt": -999}
+
+    def values():
+        return [round(walk_value(cur["brain"], ro, n), 4) for n in WALK_NAMES]
+
+    def on_event(e):
+        k = e["kind"]
+        if k == "stage":
+            cur["brain"] = e["brain"]
+            cur["pl"] += 1
+            return
+        if k == "train":
+            f = {"st": "train", "pl": cur["pl"], "p": [0, 0, 1.5708], "ob": [], "c": "s",
+                 "im": rle_labels(e["img"], pal), "d": [round(e["dop"][0], 4), round(e["dop"][1], 4)],
+                 "v": values(), "su": 0, "a": 0, "ti": e["i"], "tn": pal_names.index(e["name"]), "ts": int(e["sugar"] > 0)}
+            frames.extend(dict(f) for _ in range(4))  # hold each photo for a moment
+            return
+        if k != "tick" or (e.get("test") and e["test"] not in REPLAY_TESTS):
+            return
+        cur["di"] = max(cur["di"], e["dop"][0])
+        cur["ds"] = max(cur["ds"], e["dop"][1])
+        cur["ate"] |= int(e["ate"])
+        cur["i"] += 1
+        if cur["i"] % REPLAY_EVERY:
+            return
+        if cur["i"] - cur["vt"] >= 6:
+            cur["v"], cur["vt"] = values(), cur["i"]
+        x, y, h = e["pose"]
+        frames.append({"st": e["stage"], "pl": cur["pl"], "p": [round(x, 3), round(y, 3), round(h, 3)],
+                       "ob": [[pal_names.index(n), round(ox, 3), round(oy, 3), r, inside]
+                              for n, ox, oy, r, inside in e["objects"]],
+                       "c": e["cmd"][0], "im": rle_labels(e["img"], pal), "d": [round(cur["di"], 4), round(cur["ds"], 4)],
+                       "v": cur["v"], "su": e["sugar_total"], "a": cur["ate"]})
+        cur.update(di=0.0, ds=0.0, ate=0)
+
+    res = run_walk(wiring, seed, variant, on_event=on_event, realism=realism, params=params, brain_kw=brain_kw,
+                   route=route, n_train=n_train)
+    return frames, res, pal_names, pal
+
+
+def walk_result_text(t):
+    if t["first"] is None:
+        return "Approached neither (kept searching)."
+    name = t["target"] if t["first"] == "target" else t["other"]
+    return "Walked to the " + name.replace("+", " with ").replace("bowl with orange", "orange in the bowl").replace(
+        "cup with orange", "orange in the cup") + "."
+
+
+def write_walk_replay(path, wiring, seed, variant, realism, params, brain_kw, route="journey", n_train=20):
+    runs = []
+    for lab, w in (("Self-reward ON", wiring), ("Feedback cut", control(wiring, "no_feedback"))):
+        fr, res, pal_names, pal = record_walk(w, seed, variant, realism, params, brain_kw, route, n_train)
+        runs.append({"label": lab, "frames": fr, "results": {k: walk_result_text(t) for k, t in res["tests"].items()}})
+    stages = []
+    for f in runs[0]["frames"] + runs[1]["frames"]:
+        if f["st"] not in stages:
+            stages.append(f["st"])
+    aligned = [[], []]
+    for s_ in stages:
+        segs = [[f for f in r["frames"] if f["st"] == s_] for r in runs]
+        L = max(len(x) for x in segs)
+        for k, seg in enumerate(segs):
+            if seg:
+                aligned[k] += seg + [dict(seg[-1], hold=1) for _ in range(L - len(seg))]
+    step = max(1, int(np.ceil(len(aligned[0]) / MAX_FRAMES)))
+    for k, r in enumerate(runs):
+        r["frames"] = aligned[k][::step]
+    allv = [x for r in runs for f in r["frames"] for x in f["v"]]
+    alld = [x for r in runs for f in r["frames"] for x in f["d"]]
+    data = {"names": WALK_NAMES, "colours": [[int(round(c * 255)) for c in WALK[n][0]] for n in WALK_NAMES],
+            "objNames": pal_names, "objColours": [[int(round(c * 255)) for c in col] for col in pal],
+            "W": 96, "H": 24, "seed": seed, "variant": variant, "wiring": wiring.source, "half": WALK_HALF,
+            "objR": 0.1, "vmax": round(max(allv) * 1.1 + 1e-6, 4), "dmax": round(max(alld) * 1.1 + 1e-6, 4),
+            "thr": round(0.1 * max(max(allv), 1e-6), 4), "thrNote": "10% of the largest value in the replay",
+            "titles": WALK_TITLES,
+            "captions": walk_captions(variant, route), "testStages": ["headline"], "runs": runs}
+    blob = json.dumps(data, separators=(",", ":")).replace("</", "<\\/")
+    html = TEMPLATE.replace("/*__DATA__*/null", blob)
+    html = html.replace("<h1>A free-roaming robot dog that rewards itself</h1>",
+                        "<h1>A robot dog that walks through rooms and teaches itself what is good</h1>")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(html)
+    return len(html), len(runs[0]["frames"])
+
+
 # =============================================================================== main
+def main_walk(a, wiring, realism):
+    params = walk_loop_params()
+    if a.learn_every:
+        params = replace(params, learn_every=a.learn_every)
+    if a.wander:
+        params = replace(params, wander=True)
+    t0 = time.time()
+    print(f"wiring: {wiring.source}; realism: {'NOISY' if a.noisy else 'default'}; route: {ROUTES[a.route]}; "
+          f"reward training photos: {a.n_train}")
+    print(f"loop: {params}")
+    print("mean value of each object seen alone at 0.5 m, after each stage; tests with learning off, random sides")
+    results, first = {}, True
+    for variant in a.variants.split(","):
+        for lab, w in (("self-reward", wiring), ("no_feedback", control(wiring, "no_feedback"))):
+            runs = [run_walk(w, s, variant, realism=realism, params=params, route=a.route, n_train=a.n_train)
+                    for s in range(a.seeds)]
+            results[(variant, lab)] = runs
+            summarise_walk(f"{variant} {lab}", runs, show_head=first)
+            first = False
+    print(f"({time.time() - t0:.0f} s)")
+    if a.replay:
+        v = a.replay_variant or ("strict" if "strict" in a.variants.split(",") else a.variants.split(",")[0])
+        size, nf = write_walk_replay(a.out, wiring, 0, v, realism, params, None, a.route, a.n_train)
+        print(f"wrote {a.out} ({size / 1e6:.2f} MB, {nf} frames per panel, variant {v}, seed 0)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--story", choices=("walk", "roam"), default="walk",
+                    help="walk (default): reward training, then rooms the dog walks through, then the orange-in-a-"
+                         "bowl test; roam: the earlier apple/bowl/card arena story")
+    ap.add_argument("--route", default="journey", choices=list(ROUTES), help="walk story: which rooms")
+    ap.add_argument("--n-train", type=int, default=20, help="walk story: number of rewarded apple photos")
     ap.add_argument("--seeds", type=int, default=10)
     ap.add_argument("--real", action="store_true", help="use self_reward.real_wiring()")
     ap.add_argument("--noisy", action="store_true", help="pessimistic realism knobs (NOISY)")
     ap.add_argument("--learn-every", type=int, default=None,
                     help="learn on every k-th non-empty frame (default: learn when the centre view changes)")
+    ap.add_argument("--learn", choices=("sequence", "together"), default="sequence",
+                    help="sequence: brain.step(centre third); together: brain.see([L, C, R])")
+    ap.add_argument("--layout", choices=("tuned", "loose"), default="tuned",
+                    help="tuned: pair laid out for the left search turn; loose: random arrangement per seed")
+    ap.add_argument("--search", choices=("left", "right", "random"), default=None,
+                    help="search-turn direction (default: left for tuned, random per put-down for loose)")
     ap.add_argument("--wander", action="store_true", help="random short walks while searching")
     ap.add_argument("--variants", default="strict,natural")
     ap.add_argument("--replay", dest="replay", action="store_true", default=True)
@@ -851,21 +1468,25 @@ def main():
     else:
         wiring = synthetic_wiring()
     realism = NOISY if a.noisy else DEFAULT
+    if a.story == "walk":
+        return main_walk(a, wiring, realism)
     params = LoopParams()
     if a.learn_every:  # learn on every k-th non-empty frame instead of on view changes
         params = replace(params, learn_on="every", learn_every=a.learn_every)
     if a.wander:
         params = replace(params, wander=True)
+    params = replace(params, learn_mode=a.learn,
+                     search_dir=a.search or ("random" if a.layout == "loose" else "left"))
 
     t0 = time.time()
     print(f"wiring: {wiring.source}; realism: {'NOISY' if a.noisy else 'default'} {realism}")
-    print(f"loop: {params}")
+    print(f"loop: {params}; layout: {a.layout}")
     print("mean value of each object seen alone at 0.5 m (centre third), at the end of each stage")
     results = {}
     first = True
     for variant in a.variants.split(","):
         for lab, w in (("self-reward", wiring), ("no_feedback", control(wiring, "no_feedback"))):
-            runs = [run_roam(w, s, variant, realism=realism, params=params, brain_kw=BRAIN_KW)
+            runs = [run_roam(w, s, variant, realism=realism, params=params, brain_kw=BRAIN_KW, layout=a.layout)
                     for s in range(a.seeds)]
             results[(variant, lab)] = runs
             summarise(f"{variant} {lab}", runs, show_head=first)
@@ -877,7 +1498,7 @@ def main():
             rs = results.get((v, "self-reward"))
             return -1 if rs is None else sum(r["tests"]["card_test"]["reached"] for r in rs)
         v = a.replay_variant or max(a.variants.split(","), key=score)
-        size, nf = write_replay(a.out, wiring, 0, v, realism, params, BRAIN_KW)
+        size, nf = write_replay(a.out, wiring, 0, v, realism, params, BRAIN_KW, a.layout)
         print(f"wrote {a.out} ({size / 1e6:.2f} MB, {nf} frames per panel, variant {v}, seed 0)")
 
 

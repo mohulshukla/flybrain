@@ -1,0 +1,932 @@
+"""LIVE demo server: the fly-brain dog learns in real time and every tick is streamed to a web page.
+
+Nothing is precomputed. A sim thread owns the brain and the body, advances at --tps ticks/second and
+emits one JSON frame per tick over Server-Sent Events. Every restart draws a new seed from the clock
+(unless --seed / a restart seed is given): start poses, object positions in each room, the order of
+the middle rooms, the order of the tests, camera noise and brightness jitter all change, so runs
+differ. Failures are not hidden: if a test is failed the stream shows it.
+
+    python3 demo_live.py                       # synthetic wiring, http://localhost:8792/
+    python3 demo_live.py --real                # FlyWire v783 mushroom body (mb_wiring_flywire783.npz)
+    python3 demo_live.py --real --seed 42 --tps 12 --compare
+    python3 demo_live.py --real --bench 300    # measure achievable ticks/sec (no server), then exit
+
+    stdlib only (http.server, threading, json, zlib); numpy + scipy as the rest of the repo.
+
+Endpoints
+    GET  /           the page file (--page, default demo_show_live.html), else redirect to /debug
+    GET  /debug      tiny built-in check page (top-down canvas, camera strip, values, control buttons)
+    GET  /events     Server-Sent Events stream (see EVENTS)
+    GET  /state      current state JSON (same as the "state" object below)
+    POST /control    JSON command (see CONTROLS); answers {"ok": bool, "state": {...}, "error"?: str}
+    GET  /<file>     other files in this folder with .html .js .json .css .png extensions (e.g. vendor/three.module.min.js)
+    All responses carry Access-Control-Allow-Origin: * (a page on localhost:8791 can connect).
+
+THE STORY (one run; roam_sim's walk story, driven tick by tick)
+    stage "train"    reward training: n_train photos of the apple WITH sugar (the only innate reward)
+                     plus unrewarded photos of neutral things (roam_sim.train_reward). One photo = one tick.
+    stage "check"    kitchen floor, an apple roughly ahead: does it walk to it? (n_check put-downs)
+    rooms            roam_sim.ROUTES[--route] (default "journey": kitchen, living_room, workshop);
+                     first room fixed, the rest shuffled per run. Each room = roam_sim.JOURNEY[key]:
+                     `puts` put-downs of `ticks` ticks; the dog walks and learns continuously
+                     (brain_loop, part vision walk_parts -> brain.see). Object clusters are jittered
+                     +-0.2 m and the room is mirrored left/right with p=0.5. Sugar only if --variant natural.
+    tests            roam_sim.WALK_TESTS in random order, room roam_sim.TEST_ROOM, learning OFF,
+                     random sides; result = which group the dog reached first (or none in test_ticks).
+    "done"           the run is over; the server idles until a restart (or --loop restarts it after 20 s).
+
+EVENTS (SSE; `event: <name>` + `data: <json>`; every payload has "run" = restart counter)
+  hello   sent on connect and to everyone on every restart. Page: reset everything on hello.
+    {run, seed, wiring: {source, P, K, M, D, beta, syn: {kc_pn, mbon_kc, dan_mbon, mbon_dan}},
+     variant, route: [room keys in the order of this run], names: [objects, the order of every "v"],
+     catalogue: {name: {rgb: [r,g,b] 0..1, r: radius m}}, rooms: <rooms.json as loaded>,
+     offset: [ox, oy] (sim = rooms.json - offset; ALL positions in the stream are rooms.json coords),
+     titles: {stage key: caption}, tests: [[name, target names, other names], ...] in run order,
+     realism: {cam_noise, jitter, motion_noise}, cam: {w: 96, h: 24, fov_deg: 70},
+     state: <state>, history: [compact, ...] (every tick so far), marks: [mark, ...] so far,
+     last: <last frame or null>}
+  frame   one per tick:
+    {run, tick, seed, wiring: "synthetic"|"FlyWire v783",
+     k: "look" (training photo) | "move" (walking tick) | "test" (walking tick, learning off),
+     st: stage key (train/check/<room key>/<test name>), cap: caption, room: rooms.json room name,
+     put: [i, n] put-down i of n in this stage (1-based) or null, test: test name or null,
+     dog: [x, y, heading] (m, rad CCW from +x, wrapped to [-pi, pi)),
+     ob:  [[name, x, y], ...] objects present,  obx: [[name, x, y, radius, inside-name|null], ...],
+     cmd: forward/left/right/stop (null on training photos), su: sugar given this tick (0/1),
+     ate: touched the apple this tick (bool), learned: brain learned this tick (bool),
+     di: dopamine from us (innate, summed over this tick's glances), ds: dopamine from itself,
+     pe: null (kept for demo_show schema compatibility),
+     v:  [value of each object in `names`, seen alone at 0.5 m, in innate-reward units (1.0 = sugar)],
+     vals: [L, C, R] the brain's value of each camera third THIS tick -- exactly the numbers
+           roam_sim.brain_loop steered by to pick `cmd` (turn to the best third, forward if the centre is
+           ~best, search turn when nothing is valued; -1 = nothing there / inhibition of return).
+           All walking comes from these values; the story only picks put-down poses and room contents.
+           On training photos (k "look") cmd is null and vals are the photo's part values per third,
+     look: [{n: object name or "?", t: third 0..2, s: size (pixel fraction), v: value}, ...] parts it sees,
+     seen: [names inside the camera's field of view (ground truth, for highlighting)],
+     img: base64 PNG of the 96x24 camera image (data:image/png;base64,<img>),
+     cut: feedback loop cut on the main brain (bool),
+     cmp: null or {label, di, ds, v: [...] like v, cut: true} -- comparison brain (loop cut) fed the
+          same frames in lockstep (it does not steer; the main brain steers),
+     cnt: {ticks, steps, sugar, touches, arrivals, episodes, dop_innate, dop_self, self_frac},
+     result: on the last tick of a test: {first: "target"|"other"|null, target, other}, else absent}
+  mark    story markers: {run, tick, kind, ...}
+     kind "stage"   {st, cap, room}            a stage begins
+     kind "putdown" {st, put: [i, n], dog, ob}  the dog was picked up and put down (episode ended)
+     kind "values"  {st, v, cmp_v|null}        values at the end of a stage
+     kind "test_result" {test, first, target, other, side}
+     kind "control" {cmd, ...}                 a control was applied (cut, compare, place, ...)
+     kind "done"    {tests: {name: first}, passed (= tests with first == "target", incl. control
+                    tests such as box_vs_cup where "target" is NOT the expected answer), n_tests, sugar_total, self_frac, check_reached}
+  state   whenever pause/speed/cut/compare change: <state>
+    state = {run, seed, paused, tps, cut, compare, stage, tick, done}
+  compact (history entry) = {tick, st, di, ds, su, v, cv (comparison v or null), cut}
+
+CONTROLS (POST /control, JSON body)
+    {"cmd": "restart", "seed"?: int, "compare"?: bool, "route"?: str, "variant"?: "strict"|"natural"}
+    {"cmd": "pause"} | {"cmd": "resume"} | {"cmd": "toggle"}
+    {"cmd": "step", "n"?: 1}                  advance n ticks (pauses first)
+    {"cmd": "speed", "tps": float}            0 = as fast as possible
+    {"cmd": "cut", "on": bool}                cut / restore MBON->DAN feedback (brain.Fb) on the RUNNING brain
+    {"cmd": "compare", "on": bool}            on: fork a copy of the brain as it is NOW with its loop cut,
+                                              run it in lockstep; off: drop it
+    {"cmd": "skip"}                           end the current stage now, go to the next
+    {"cmd": "place", "name": str, "x": m, "y": m}   rooms.json coords; moves it (with anything inside it)
+                                              if present, else adds it. Names: catalogue (+ sim_arena colours)
+    {"cmd": "remove", "name": str}            removes it (and anything inside it)
+  Placing/removing does not move a test's scoring spots: test results stay tied to where the
+  experimenter put the groups.
+
+BODY. The loop only talks to roam_sim.Body (frame/send/ate). --body sim (default) uses roam_sim.SimBody.
+--body real is the hook for the robot: implement RealBody below (see roam_sim's "real dog" notes);
+frames then carry dog/ob = null because there is no ground truth.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import json
+import os
+import queue
+import struct
+import sys
+import threading
+import time
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import numpy as np
+
+import roam_sim as R
+from self_reward import SelfRewardBrain, control, synthetic_wiring
+from sim_arena import COLOURS, N_BINS, Arena, Obj
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FOV = np.deg2rad(70.0)
+
+
+# =============================================================================== small helpers
+def png_b64(img) -> str:
+    """(H, W, 3) float 0..1 -> base64 PNG (stdlib zlib, no PIL)."""
+    a = np.clip(np.round(np.asarray(img) * 255), 0, 255).astype(np.uint8)
+    h, w = a.shape[:2]
+    raw = b"".join(b"\x00" + a[i].tobytes() for i in range(h))
+
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+    return base64.b64encode(png).decode("ascii")
+
+
+def r4(x):
+    return None if x is None else round(float(x), 4)
+
+
+def catalogue():
+    cat = {n: {"rgb": list(c), "r": 0.10} for n, c in COLOURS.items()}
+    for n, (rgb, r) in {**getattr(R, "NEUTRAL", {}), **R.WALK}.items():
+        cat[n] = {"rgb": list(rgb), "r": r}
+    return cat
+
+
+class Restart(Exception):
+    pass
+
+
+class Skip(Exception):
+    pass
+
+
+class Twin:
+    """The brain the loop sees. Forwards learning calls to the main brain AND (if set) a comparison
+    brain, in lockstep on the same views and the same glance order. Steering uses the main brain only."""
+
+    def __init__(self, a, b=None):
+        self.__dict__.update(a=a, b=b, out_b=[])
+
+    def __getattr__(self, k):              # prev, v_peak, usage, ... come from the main brain
+        return getattr(self.a, k)
+
+    def step(self, x, sugar=0.0, pain=0.0, learn=True):
+        if self.b is not None:
+            self.out_b.append(self.b.step(x, sugar=sugar, pain=pain, learn=learn))
+        return self.a.step(x, sugar=sugar, pain=pain, learn=learn)
+
+    def see(self, views, sugar=0.0, rng=None, patience=3):
+        if self.b is not None:
+            rb = copy.deepcopy(rng) if rng is not None else None   # same glance order
+            self.out_b.extend(self.b.see(views, sugar=sugar, rng=rb, patience=patience))
+        return self.a.see(views, sugar=sugar, rng=rng, patience=patience)
+
+    def end_episode(self):
+        if self.b is not None:
+            self.b.end_episode()
+        self.a.end_episode()
+
+    def value(self, x):
+        return self.a.value(x)
+
+
+class FastBrain(SelfRewardBrain):
+    """self_reward.SelfRewardBrain with the same maths, computed sparsely so the real wiring runs live:
+    PN input folded into a (K, n_features) matrix, and only the ~5% active Kenyon cells' columns are
+    read / updated (G is zero off real synapses, so G * mask == G). Checked against SelfRewardBrain on
+    300 random steps (real wiring): same maths; the only difference is float rounding, which can flip
+    which KC wins a near-tie at the 5% winner-take-all boundary (~3% of views), so learned weights
+    drift apart slightly (value diff ~1e-4). Step 11 -> 4 ms, value 8 -> 0.7 ms on the real wiring."""
+
+    def __init__(self, w, n_features, **kw):
+        super().__init__(w, n_features, **kw)
+        E = np.zeros((len(self.feat_to_pn), n_features))
+        E[np.arange(len(self.feat_to_pn)), self.feat_to_pn] = 1.0
+        self.A = self.kc_pn @ E                      # (K, n_features)
+
+    def encode(self, x):
+        h = self.A @ np.asarray(x, float)
+        k = np.zeros(h.shape[0])
+        k[np.argpartition(h, -self.k_active)[-self.k_active:]] = 1.0
+        return k
+
+    def mbon(self, k):
+        idx = np.flatnonzero(k)
+        n = np.maximum(self.mask[:, idx].sum(1), 1.0)
+        return self.G[:, idx].sum(1) / n
+
+    def _learn(self, future_m):
+        k, m, innate = self.prev
+        dan = innate + self.beta * (self.Fb @ future_m)
+        delta = self.T @ dan - m
+        idx = np.flatnonzero(k)
+        gate = 1.0 / (1.0 + self.usage[idx]) if self.gated else np.ones(len(idx))
+        sub = self.G[:, idx] + self.lr * np.outer(delta, gate) * self.mask[:, idx]
+        self.G[:, idx] = np.clip(sub, 0, None)
+        self.usage[idx] += self.usage_rate
+
+
+class RealBody(R.Body):
+    """Hook for the real robot dog (not implemented here; see the end of roam_sim.py)."""
+
+    def __init__(self, *a, **k):
+        raise SystemExit("--body real: implement RealBody.frame/send/ate (camera, Bittle serial, sugar key)")
+
+
+# =============================================================================== the engine
+class Engine:
+    def __init__(self, wiring, tps=8.0, seed=None, compare=False, route="journey", variant="strict",
+                 body="sim", n_train=20, n_check=2, loop=False, paused=False):
+        self.wiring, self.wiring_cut = wiring, control(wiring, "no_feedback")
+        self.tps, self.route_key, self.variant, self.body_kind = float(tps), route, variant, body
+        self.n_train, self.n_check, self.loop = n_train, n_check, loop
+        self.names = list(R.WALK_NAMES)
+        self.cat = catalogue()
+        self.bins = {n: int(R._hue_bins(np.array([self.cat[n]["rgb"]]))[0]) for n in self.cat}
+        self.ox, self.oy = getattr(R, "ROOM_OFFSET", (0.0, 0.8))
+        with open(os.path.join(HERE, "rooms.json")) as f:
+            self.rooms = json.load(f)
+        self.lock = threading.RLock()
+        self.clients = []                       # list of queue.Queue
+        self.cmds = queue.Queue()
+        self.run_id = 0
+        self.next_cfg = {"seed": seed, "compare": compare}
+        self.paused, self.steps_left = paused, 0
+        self.want_restart = None
+        self.done = False
+        self.hello = None
+        self.history, self.marks, self.last = [], [], None
+        self.tick_time = []
+        threading.Thread(target=self._thread, daemon=True).start()
+
+    # ---------------------------------------------------------------- streaming
+    def subscribe(self):
+        q = queue.Queue(maxsize=2000)
+        with self.lock:
+            self.clients.append(q)
+            if self.hello is not None:
+                q.put(("hello", self._hello_payload()))
+        return q
+
+    def unsubscribe(self, q):
+        with self.lock:
+            if q in self.clients:
+                self.clients.remove(q)
+
+    def _send(self, kind, data):
+        msg = json.dumps(data, separators=(",", ":"))
+        with self.lock:
+            for q in list(self.clients):
+                try:
+                    q.put_nowait((kind, msg))
+                except queue.Full:            # a stuck client: drop it
+                    self.clients.remove(q)
+
+    def _hello_payload(self):
+        h = dict(self.hello, state=self.state(), history=self.history, marks=self.marks, last=self.last)
+        return json.dumps(h, separators=(",", ":"))
+
+    def state(self):
+        return {"run": self.run_id, "seed": getattr(self, "seed", None), "paused": self.paused, "tps": self.tps,
+                "cut": getattr(self, "cut", False), "compare": getattr(self, "twin", None) is not None
+                and self.twin.b is not None, "stage": getattr(self, "stage", None),
+                "tick": getattr(self, "tick", 0), "done": self.done}
+
+    def mark(self, kind, **kw):
+        m = {"run": self.run_id, "tick": self.tick, "kind": kind, **kw}
+        with self.lock:
+            self.marks.append(m)
+        self._send("mark", m)
+
+    # ---------------------------------------------------------------- controls (any thread)
+    def control(self, c):
+        cmd = c.get("cmd")
+        if cmd == "restart":
+            with self.lock:
+                self.want_restart = {"seed": c.get("seed"), "compare": c.get("compare"),
+                                     "route": c.get("route"), "variant": c.get("variant")}
+                self.paused = False
+        elif cmd == "pause":
+            self.paused = True
+        elif cmd == "resume":
+            self.paused, self.steps_left = False, 0
+        elif cmd == "toggle":
+            self.paused = not self.paused
+        elif cmd == "step":
+            self.paused = True
+            self.steps_left += int(c.get("n", 1))
+        elif cmd == "speed":
+            self.tps = max(0.0, float(c["tps"]))
+        elif cmd in ("cut", "compare", "skip", "place", "remove"):
+            if cmd in ("place", "remove") and c.get("name") not in self.cat:
+                raise ValueError(f"unknown object {c.get('name')!r}; known: {sorted(self.cat)}")
+            self.cmds.put(c)                  # applied by the sim thread between ticks
+        else:
+            raise ValueError(f"unknown cmd {cmd!r}")
+        self._send("state", self.state())
+        return self.state()
+
+    def _apply(self, c):
+        """Sim thread only, between ticks."""
+        cmd = c["cmd"]
+        if cmd == "cut":
+            self.cut = bool(c.get("on", True))
+            self.brain.Fb = np.zeros_like(self.Fb0) if self.cut else self.Fb0.copy()
+            self.mark("control", cmd="cut", on=self.cut)
+        elif cmd == "compare":
+            if c.get("on", True):
+                b = copy.deepcopy(self.brain)
+                b.Fb = np.zeros_like(b.Fb)
+                self.twin.b, self.cmp_label = b, f"loop cut from tick {self.tick}"
+            else:
+                self.twin.b = None
+            self.mark("control", cmd="compare", on=self.twin.b is not None, label=self.cmp_label)
+        elif cmd == "skip":
+            self.mark("control", cmd="skip", st=self.stage)
+            raise Skip()
+        elif cmd in ("place", "remove"):
+            self._edit_objects(c)
+            self.mark("control", **c)
+        self._send("state", self.state())
+
+    def _edit_objects(self, c):
+        if self.body_kind != "sim":
+            return
+        a = self.body.arena
+        name = c["name"]
+        o = next((o for o in a.objects if o.name == name), None)
+        inside = [] if o is None else [q for q in a.objects if q is not o and q.r < o.r
+                                        and np.hypot(q.x - o.x, q.y - o.y) < o.r - q.r + 1e-6]
+        if c["cmd"] == "remove":
+            a.objects = [q for q in a.objects if q is not o and q not in inside]
+            return
+        x, y = float(c["x"]) - self.ox, float(c["y"]) - self.oy
+        if o is None:
+            cat = self.cat[name]
+            a.objects.append(Obj(name, tuple(cat["rgb"]), x, y, cat["r"]))
+        else:
+            dx, dy = x - o.x, y - o.y
+            for q in [o] + inside:
+                q.x, q.y = q.x + dx, q.y + dy
+        # containers first (render ties: later paints over), so things put IN a bowl show
+        a.objects.sort(key=lambda q: -q.r)
+
+    # ---------------------------------------------------------------- pacing gate (sim thread)
+    def _gate(self):
+        t_next = self.t_last + (1.0 / self.tps if self.tps > 0 else 0.0)
+        while True:
+            if self.want_restart is not None:
+                raise Restart()
+            while not self.cmds.empty():
+                self._apply(self.cmds.get())
+            if self.paused:
+                if self.steps_left > 0:
+                    self.steps_left -= 1
+                    break
+                time.sleep(0.02)
+                t_next = time.time()
+                continue
+            now = time.time()
+            if now >= t_next:
+                break
+            time.sleep(min(0.02, t_next - now))
+        self.t_last = time.time()
+
+    # ---------------------------------------------------------------- frames
+    def _values(self, brain):
+        """roam_sim.walk_value for every object. The readout camera is noise-free, so each object's
+        view (largest part's histogram) is the same every time: computed once, then only brain.value()."""
+        if not hasattr(self, "_ro_x"):
+            self._ro_x = {}
+            for n in self.names:
+                tap = type("Tap", (), {"value": lambda _s, x, n=n: self._ro_x.__setitem__(n, np.array(x)) or 0.0})()
+                R.walk_value(tap, self.ro, n)
+        return [r4(brain.value(self._ro_x[n])) if n in self._ro_x else 0.0 for n in self.names]
+
+    def _name_of(self, part):
+        b = part.get("bin")
+        here = [o.name for o in self.body.arena.objects] if self.body_kind == "sim" else []
+        for n in here + list(self.cat):
+            if self.bins.get(n) == b:
+                return n
+        return "?"
+
+    def _frame(self, k, img, cmd, su, ate, learned, dop, vals, parts, dog, objs):
+        t0 = time.time()
+        self.tick += 1
+        st = self.stats
+        if k == "look":
+            st.dop_innate += dop[0]
+            st.dop_self += dop[1]
+        cmp = None
+        cv = None
+        if self.twin.b is not None:
+            outs = self.twin.out_b
+            cdi = sum(max(o["dopamine_innate"], 0.0) for o in outs)
+            cds = sum(max(o["dopamine_self"], 0.0) for o in outs)
+            cv = self._values(self.twin.b)
+            cmp = {"label": self.cmp_label, "di": r4(cdi), "ds": r4(cds), "v": cv, "cut": True}
+        self.twin.out_b = []
+        v = self._values(self.brain)
+        seen = []
+        if dog is not None:
+            for n, x, y, r, _ in objs:
+                d = max(np.hypot(x - dog[0], y - dog[1]), r * 1.05)
+                b = (np.arctan2(y - dog[1], x - dog[0]) - dog[2] + np.pi) % (2 * np.pi) - np.pi
+                if abs(b) - np.arcsin(min(r / d, 1.0)) < FOV / 2:
+                    seen.append(n)
+        tot = st.dop_innate + st.dop_self
+        f = {"run": self.run_id, "tick": self.tick, "seed": self.seed, "wiring": self.wiring.source,
+             "k": k, "st": self.stage, "cap": self.titles.get(self.stage, self.stage), "room": self.room,
+             "put": self.put, "test": self.test,
+             "dog": None if dog is None else [r4(dog[0]), r4(dog[1]), r4((dog[2] + np.pi) % (2 * np.pi) - np.pi)],
+             "ob": [[n, r4(x), r4(y)] for n, x, y, *_ in objs],
+             "obx": [[n, r4(x), r4(y), r4(r), ins] for n, x, y, r, ins in objs],
+             "cmd": cmd, "su": int(su > 0), "ate": bool(ate), "learned": bool(learned),
+             "di": r4(dop[0]), "ds": r4(dop[1]), "pe": None, "v": v,
+             "vals": [r4(x) for x in vals],
+             "look": [{"n": self._name_of(p), "t": int(p.get("third", 1)), "s": r4(p.get("size", 0)),
+                       "v": r4(p.get("value", -1))} for p in (parts or [])],
+             "seen": seen, "img": png_b64(img), "cut": self.cut, "cmp": cmp,
+             "cnt": {"ticks": self.tick, "steps": st.steps, "sugar": st.sugar, "touches": st.touches,
+                     "arrivals": st.arrivals, "episodes": st.episodes, "dop_innate": r4(st.dop_innate),
+                     "dop_self": r4(st.dop_self), "self_frac": r4(st.dop_self / tot) if tot > 0 else 0.0}}
+        if self.pending_result is not None:
+            f["result"], self.pending_result = self.pending_result, None
+        with self.lock:
+            self.last = f
+            self.history.append({"tick": self.tick, "st": self.stage, "di": f["di"], "ds": f["ds"],
+                                 "su": f["su"], "v": v, "cv": cv, "cut": self.cut})
+        self._send("frame", f)
+        self.tick_time.append(time.time() - t0)
+        self._gate()
+
+    def _world(self):
+        """(dog pose, objects) in rooms.json coordinates."""
+        if self.body_kind != "sim":
+            return None, []
+        (x, y, h), _ = self.body.truth()
+        objs = [(n, ox + self.ox, oy + self.oy, r, ins) for n, ox, oy, r, ins in self.body.truth_full()]
+        return (x + self.ox, y + self.oy, h), objs
+
+    def on_tick(self, e):                     # brain_loop's on_event
+        if e.get("kind") != "tick":
+            return
+        dog, objs = self._world()
+        self._frame("test" if self.test else "move", e["img"], e["cmd"], e["sugar"], e["ate"], e["learned"],
+                    e["dop"], e["vals"], e["parts"], dog, objs)
+
+    def on_train(self, e):                    # train_reward's emit: one photo = one tick
+        if e.get("kind") != "train":
+            return
+        x, y = e["dist"] * np.cos(np.pi / 2 + e["bearing"]), e["dist"] * np.sin(np.pi / 2 + e["bearing"])
+        rgb_r = self.cat.get(e["name"], {"r": 0.1})["r"]
+        self.stats.sugar += int(e["sugar"] > 0)
+        vals = [-1.0, -1.0, -1.0]
+        for p in e["parts"]:
+            vals[p["third"]] = max(vals[p["third"]], p["value"])
+        self._frame("look", e["img"], None, e["sugar"], e["sugar"] > 0, True, e["dop"], vals, e["parts"],
+                    (0.0, 0.0, np.pi / 2), [(e["name"], x, y, rgb_r, None)])
+
+    # ---------------------------------------------------------------- the story (sim thread)
+    def _thread(self):
+        while True:
+            try:
+                self._new_run()
+                self._story()
+                self.done = True
+                self._send("state", self.state())
+                t_end = time.time()
+                while True:                   # idle until a restart
+                    if self.want_restart is not None:
+                        raise Restart()
+                    while not self.cmds.empty():
+                        c = self.cmds.get()
+                        if c["cmd"] in ("cut", "compare"):
+                            try:
+                                self._apply(c)
+                            except Skip:
+                                pass
+                    if self.loop and time.time() - t_end > 20:
+                        self.want_restart = {}
+                    time.sleep(0.05)
+            except Restart:
+                continue
+            except Exception as ex:           # keep the server alive, show the error
+                import traceback
+                traceback.print_exc()
+                self.mark("error", error=repr(ex))
+                while self.want_restart is None:
+                    time.sleep(0.1)
+
+    def _new_run(self):
+        with self.lock:
+            cfg = {**self.next_cfg, **{k: v for k, v in (self.want_restart or {}).items() if v is not None}}
+            self.want_restart = None
+        seed = cfg.get("seed")
+        self.seed = int(seed) if seed is not None else int(time.time() * 1000) % 1_000_000
+        self.next_cfg = {"seed": None, "compare": cfg.get("compare", False)}
+        self.route_key = cfg.get("route") or self.route_key
+        self.variant = cfg.get("variant") or self.variant
+        while not self.cmds.empty():
+            self.cmds.get()
+        self.run_id += 1
+        s = self.seed
+        self.g = np.random.default_rng(3000 + s)          # the experimenter: layouts, poses, orders
+        self.rng = np.random.default_rng(s + 31)          # the loop's own randomness
+        rz = R.Realism(cam_noise=float(self.g.uniform(0.02, 0.05)), jitter=float(self.g.uniform(0.03, 0.10)))
+        self.realism = rz
+        kw = dict(R.BRAIN_KW)
+        ur = kw.pop("usage_rate", None)
+        self.brain = FastBrain(self.wiring, N_BINS, seed=s, **kw)
+        if ur is not None:
+            self.brain.usage_rate = ur
+        self.Fb0 = self.brain.Fb.copy()
+        cmpb = None
+        self.cmp_label = None
+        if cfg.get("compare"):
+            cmpb = FastBrain(self.wiring_cut, N_BINS, seed=s, **kw)
+            if ur is not None:
+                cmpb.usage_rate = ur
+            self.cmp_label = "same brain, loop cut from the start"
+        self.twin = Twin(self.brain, cmpb)
+        if self.body_kind == "sim":
+            self.body = R.SimBody(seed=s, realism=rz, half=R.WALK_HALF)
+        else:
+            self.body = RealBody()
+        self.ro = Arena(seed=10_000 + s, noise=0.0, jitter=0.0)   # readout camera (clean)
+        self.stats = R.LoopStats()
+        self.params = R.walk_loop_params()
+        route = list(R.ROUTES[self.route_key])
+        rest = route[1:]
+        self.g.shuffle(rest)
+        self.route = route[:1] + rest
+        tests = list(R.WALK_TESTS)
+        self.g.shuffle(tests)
+        self.tests = tests
+        self.titles = dict(getattr(R, "WALK_TITLES", {}))
+        self.titles.setdefault("train", "Reward training")
+        self.tick, self.stage, self.room, self.put, self.test = 0, None, None, None, None
+        self.cut, self.done, self.pending_result = False, False, None
+        self.t_last = time.time()
+        w = self.wiring
+        K, P = w.kc_pn.shape
+        with self.lock:
+            self.history, self.marks, self.last = [], [], None
+            self.hello = {
+                "run": self.run_id, "seed": s,
+                "wiring": {"source": w.source, "P": P, "K": K, "M": w.mbon_kc.shape[0], "D": w.dan_mbon.shape[0],
+                           "beta": w.beta, "syn": {k: int((getattr(w, k) > 0).sum())
+                                                   for k in ("kc_pn", "mbon_kc", "dan_mbon", "mbon_dan")}},
+                "variant": self.variant, "route": self.route, "names": self.names, "catalogue": self.cat,
+                "rooms": self.rooms, "offset": [self.ox, self.oy], "titles": self.titles,
+                "tests": [[t, list(a), list(b)] for t, a, b in tests],
+                "realism": {"cam_noise": round(rz.cam_noise, 4), "jitter": round(rz.jitter, 4),
+                            "motion_noise": rz.motion_noise},
+                "cam": {"w": 96, "h": 24, "fov_deg": 70}}
+            for q in self.clients:
+                try:
+                    q.put_nowait(("hello", self._hello_payload()))
+                except queue.Full:
+                    pass
+        print(f"[run {self.run_id}] seed {s}  route {self.route}  tests {[t[0] for t in tests]}  "
+              f"compare {cmpb is not None}", flush=True)
+
+    def _begin(self, stage, room):
+        self.stage, self.room, self.put = stage, room, None
+        self.mark("stage", st=stage, cap=self.titles.get(stage, stage), room=room)
+
+    def _end_values(self, stage):
+        self.mark("values", st=stage, v=self._values(self.brain),
+                  cmp_v=self._values(self.twin.b) if self.twin.b is not None else None)
+
+    def _put_down(self, groups_room, pose, i, n):
+        """groups in rooms.json coords: [(names, x, y)]; pose in sim coords."""
+        objs = [R.wobj(nm, x - self.ox, y - self.oy) for names, x, y in groups_room for nm in names]
+        self.twin.end_episode()               # lifted: nothing follows
+        self.body.setup(objs, pose, pose_noise=(0.0, 0.0))
+        self.put = [i, n]
+        dog, ob = self._world()
+        self.mark("putdown", st=self.stage, put=self.put, dog=[r4(dog[0]), r4(dog[1]), r4((dog[2] + np.pi) % (2 * np.pi) - np.pi)],
+                  ob=[[nm, r4(x), r4(y)] for nm, x, y, *_ in ob])
+
+    def _loop(self, ticks, learn=True, stop_when=None):
+        give = 1.0 if self.variant == "natural" else 0.0
+        R.brain_loop(self.body, self.twin, R.walk_parts, ticks, on_event=self.on_tick, learn=learn,
+                     sugar=give if learn else 0.0, params=self.params, rng=self.rng, stats=self.stats,
+                     stop_when=stop_when)
+
+    def _layout(self, groups):
+        """Randomise a room: mirror left/right (p=0.5), jitter each cluster (groups < 0.35 m apart move
+        together, so 'next to' stays next to) by +-0.2 m, clipped to the free working area."""
+        g = self.g
+        flip = -1.0 if g.random() < 0.5 else 1.0
+        pts = [(names, flip * x, y) for names, x, y in groups]
+        cl = list(range(len(pts)))
+        for i in range(len(pts)):
+            for j in range(i):
+                if np.hypot(pts[i][1] - pts[j][1], pts[i][2] - pts[j][2]) < 0.35:
+                    cl[i] = cl[j]
+        off = {c: (g.uniform(-0.2, 0.2), g.uniform(-0.2, 0.2)) for c in set(cl)}
+        out = []
+        for (names, x, y), c in zip(pts, cl):
+            out.append((names, float(np.clip(x + off[c][0], -0.9, 0.9)), float(np.clip(y + off[c][1], -0.2, 1.4))))
+        return out
+
+    def _start_near(self, target_room):
+        g = self.g
+        tx, ty = target_room[0] - self.ox, target_room[1] - self.oy
+        while True:
+            x, y = g.uniform(-1.3, 1.3), g.uniform(-1.4, 0.3)
+            if 1.0 <= np.hypot(tx - x, ty - y) <= 1.7:
+                break
+        return (x, y, np.arctan2(ty - y, tx - x) + g.choice([-1, 1]) * g.uniform(0.3, 1.0))
+
+    def _story(self):
+        g = self.g
+        oy = self.oy
+        # ---- reward training
+        self._begin("train", self.route[0] if self.route else "kitchen")
+        try:
+            R.train_reward(self.twin, self.n_train, self.seed, emit=self.on_train, ro=self.ro)
+        except Skip:
+            self.twin.end_episode()
+        self._end_values("train")
+        # ---- an apple on the kitchen floor, roughly ahead
+        self._begin("check", "kitchen")
+        reached = 0
+        try:
+            for i in range(self.n_check):
+                d, b = g.uniform(0.9, 1.3), g.uniform(-0.35, 0.35)
+                self._put_down([(("apple",), -d * np.sin(b), d * np.cos(b))],
+                               (0.0, -oy, np.pi / 2 + g.normal(0, 0.1)), i + 1, self.n_check)
+                t0 = self.stats.touches
+                self._loop(120, stop_when=lambda: self.stats.touches > t0)
+                reached += self.stats.touches > t0
+        except Skip:
+            pass
+        self._end_values("check")
+        # ---- the rooms
+        for key in self.route:
+            rm = R.JOURNEY[key]
+            self._begin(key, rm.get("room", key))
+            groups = self._layout(rm["groups"])
+            try:
+                for i in range(rm["puts"]):
+                    self._put_down(groups, self._start_near(groups[0][1:]), i + 1, rm["puts"])
+                    self._loop(int(rm["ticks"]))
+            except Skip:
+                pass
+            self._end_values(key)
+        # ---- tests, learning OFF
+        results = {}
+        for tname, tgt, oth in self.tests:
+            self._begin(tname, getattr(R, "TEST_ROOM", "patio"))
+            self.test = tname
+            side = int(g.choice([-1, 1]))
+            pt = (side * g.uniform(0.35, 0.5), g.uniform(1.0, 1.4))      # rooms.json coords
+            po = (-side * g.uniform(0.35, 0.5), g.uniform(1.0, 1.4))
+            self._put_down([(tgt, *pt), (oth, *po)], (0.0, -oy, np.pi / 2 + g.normal(0, 0.1)), 1, 1)
+            first = {"hit": None}
+            r_t = self.cat[tgt[0]]["r"] + R.SimBody.DOG_R + 0.08
+            r_o = self.cat[oth[0]]["r"] + R.SimBody.DOG_R + 0.08
+
+            def check():
+                x, y, _ = self.body.truth()[0]
+                x, y = x + self.ox, y + self.oy
+                if np.hypot(x - pt[0], y - pt[1]) < r_t:
+                    first["hit"] = "target"
+                elif np.hypot(x - po[0], y - po[1]) < r_o:
+                    first["hit"] = "other"
+                if first["hit"] is not None:
+                    self.pending_result = {"first": first["hit"], "target": "+".join(tgt), "other": "+".join(oth)}
+                return first["hit"] is not None
+
+            try:
+                self._loop(150, learn=False, stop_when=check)
+            except Skip:
+                pass
+            results[tname] = first["hit"]
+            self.mark("test_result", test=tname, first=first["hit"], target="+".join(tgt), other="+".join(oth),
+                      side=side)
+            self.test = None
+        st = self.stats
+        tot = st.dop_innate + st.dop_self
+        self.stage = "done"
+        self.mark("done", tests=results, passed=sum(v == "target" for v in results.values()), n_tests=len(results),
+                  sugar_total=st.sugar, self_frac=r4(st.dop_self / tot) if tot > 0 else 0.0, check_reached=reached)
+        print(f"[run {self.run_id}] done: {results}", flush=True)
+
+
+# =============================================================================== HTTP
+DEBUG_PAGE = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>demo_live debug</title>
+<style>body{font:13px system-ui,sans-serif;margin:10px;background:#f6f6f4;color:#222}
+canvas{background:#fff;border:1px solid #bbb}#cam{image-rendering:pixelated;width:480px;height:120px;border:1px solid #bbb}
+button{margin:2px}td{padding:1px 8px}.bar{display:inline-block;height:10px;background:#c3c}</style></head><body>
+<div><b id="cap">connecting...</b> <span id="info"></span></div>
+<div style="display:flex;gap:14px;margin-top:6px"><div><canvas id="map" width="480" height="480"></canvas>
+<div>click map: place <select id="obj"></select> <button onclick="ctl({cmd:'remove',name:sel()})">remove it</button></div></div>
+<div><img id="cam"><div id="look"></div><table id="vals"></table><div id="cnt"></div>
+<div style="margin-top:8px"><button onclick="ctl({cmd:'toggle'})">pause/resume</button>
+<button onclick="ctl({cmd:'step'})">step</button>
+<button onclick="ctl({cmd:'speed',tps:4})">4 tps</button><button onclick="ctl({cmd:'speed',tps:8})">8</button>
+<button onclick="ctl({cmd:'speed',tps:30})">30</button><button onclick="ctl({cmd:'speed',tps:0})">max</button><br>
+<button onclick="ctl({cmd:'cut',on:!S.cut})">cut loop on/off</button>
+<button onclick="ctl({cmd:'compare',on:!S.compare})">compare on/off</button>
+<button onclick="ctl({cmd:'skip'})">skip stage</button>
+<button onclick="ctl({cmd:'restart'})">restart</button>
+<button onclick="ctl({cmd:'restart',compare:true})">restart + compare</button></div>
+<pre id="marks" style="height:220px;overflow:auto;background:#fff;border:1px solid #bbb;width:520px"></pre></div></div>
+<script>
+let H=null,S={},F=null;const $=id=>document.getElementById(id);
+const sel=()=>$('obj').value;
+function ctl(c){fetch('/control',{method:'POST',body:JSON.stringify(c)}).then(r=>r.json()).then(j=>{if(j.state)S=j.state;if(!j.ok)alert(j.error)})}
+const es=new EventSource('/events');
+es.addEventListener('hello',e=>{H=JSON.parse(e.data);S=H.state;$('marks').textContent='';
+ $('obj').innerHTML=Object.keys(H.catalogue).map(n=>`<option>${n}</option>`).join('');
+ H.marks.forEach(addMark);if(H.last)draw(H.last)});
+es.addEventListener('state',e=>{S=JSON.parse(e.data)});
+es.addEventListener('mark',e=>addMark(JSON.parse(e.data)));
+es.addEventListener('frame',e=>draw(JSON.parse(e.data)));
+function addMark(m){const p=$('marks');const c=Object.assign({},m);delete c.run;p.textContent+=JSON.stringify(c)+'\n';p.scrollTop=1e9}
+const B=()=>H.rooms.bounds;
+function tx(x,y){const b=B(),c=$('map'),s=Math.min(c.width/(b.x_max-b.x_min),c.height/(b.y_max-b.y_min));
+ return [(x-b.x_min)*s,c.height-(y-b.y_min)*s,s]}
+$('map').onclick=ev=>{const b=B(),c=$('map'),r=c.getBoundingClientRect(),s=Math.min(c.width/(b.x_max-b.x_min),c.height/(b.y_max-b.y_min));
+ ctl({cmd:'place',name:sel(),x:(ev.clientX-r.left)/s+b.x_min,y:(c.height-(ev.clientY-r.top))/s+b.y_min})};
+const rgb=a=>`rgb(${a.map(v=>Math.round(v*255)).join(',')})`;
+function draw(f){F=f;if(!H)return;const c=$('map'),g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);
+ const room=H.rooms.rooms[f.room];
+ if(room){g.fillStyle=rgb(room.floor.rgb);g.fillRect(0,0,c.width,c.height);
+  room.furniture.forEach(u=>{const[a,b,s]=tx(u.x-u.w/2,u.y+u.d/2);g.fillStyle=rgb(u.rgb);g.fillRect(a,b,u.w*s,u.d*s);
+   g.fillStyle='#000';g.fillText(u.name,a+2,b+10)})}
+ f.obx.forEach(([n,x,y,r])=>{const[a,b,s]=tx(x,y);g.beginPath();g.arc(a,b,r*s,0,7);g.fillStyle=rgb(H.catalogue[n].rgb);g.fill();
+  g.strokeStyle=f.seen.includes(n)?'#000':'#888';g.stroke();g.fillStyle='#000';g.fillText(n,a+r*s+2,b)});
+ if(f.dog){const[a,b,s]=tx(f.dog[0],f.dog[1]),h=f.dog[2];g.save();g.translate(a,b);g.rotate(-h);
+  g.fillStyle='rgba(255,200,0,.18)';g.beginPath();g.moveTo(0,0);g.arc(0,0,2.5*s,-0.61,0.61);g.fill();
+  g.fillStyle='#333';g.beginPath();g.moveTo(0.12*s,0);g.lineTo(-0.08*s,0.06*s);g.lineTo(-0.08*s,-0.06*s);g.fill();g.restore()}
+ $('cam').src='data:image/png;base64,'+f.img;
+ $('cap').textContent=f.cap+(f.put?` (put-down ${f.put[0]}/${f.put[1]})`:'')+' — '+f.room;
+ $('info').textContent=` run ${f.run} seed ${f.seed} ${f.wiring} tick ${f.tick} cmd ${f.cmd} ${S.paused?'PAUSED':''} tps ${S.tps}${f.cut?' LOOP CUT':''}`;
+ $('look').textContent='sees: '+f.look.map(p=>`${p.n}@${'LCR'[p.t]} v=${p.v}`).join('  ')+(f.su?'  SUGAR':'');
+ $('vals').innerHTML='<tr><td></td><td>value (main)</td><td>'+(f.cmp?'cut':'')+'</td></tr>'+H.names.map((n,i)=>
+  `<tr><td>${n}</td><td><span class=bar style="width:${Math.max(0,f.v[i])*200}px"></span> ${f.v[i]}</td><td>${f.cmp?f.cmp.v[i]:''}</td></tr>`).join('');
+ const k=f.cnt;$('cnt').textContent=`dopamine from us ${f.di}  from itself ${f.ds} | totals: us ${k.dop_innate} itself ${k.dop_self} (${Math.round(100*k.self_frac)}% self) sugar ${k.sugar} steps ${k.steps} arrivals ${k.arrivals}`+(f.cmp?` | cmp ds ${f.cmp.ds}`:'')+(f.result?' | RESULT '+JSON.stringify(f.result):'')}
+</script></body></html>"""
+
+STATIC_EXT = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".json": "application/json",
+              ".css": "text/css", ".png": "image/png"}
+
+
+def make_handler(engine: Engine, page: str):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _cors(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+        def _body(self, code, data: bytes, ctype):
+            self.send_response(code)
+            self._cors()
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _json(self, code, obj):
+            self._body(code, json.dumps(obj).encode(), "application/json")
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path == "/events":
+                return self._events()
+            if path == "/debug":
+                return self._body(200, DEBUG_PAGE.encode(), "text/html; charset=utf-8")
+            if path == "/state":
+                return self._json(200, engine.state())
+            if path == "/":
+                p = os.path.join(HERE, page)
+                if os.path.exists(p):
+                    with open(p, "rb") as f:
+                        return self._body(200, f.read(), "text/html; charset=utf-8")
+                self.send_response(302)
+                self.send_header("Location", "/debug")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            p = os.path.realpath(os.path.join(HERE, path.lstrip("/")))
+            ext = os.path.splitext(p)[1]
+            if p.startswith(HERE + os.sep) and ext in STATIC_EXT and os.path.isfile(p):
+                with open(p, "rb") as f:
+                    return self._body(200, f.read(), STATIC_EXT[ext])
+            self._body(404, b"not found", "text/plain")
+
+        def do_POST(self):
+            if self.path.split("?")[0] != "/control":
+                return self._body(404, b"not found", "text/plain")
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                c = json.loads(self.rfile.read(n) or b"{}")
+                self._json(200, {"ok": True, "state": engine.control(c)})
+            except Exception as ex:
+                self._json(400, {"ok": False, "error": str(ex), "state": engine.state()})
+
+        def _events(self):
+            self.send_response(200)
+            self._cors()
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.close_connection = True
+            q = engine.subscribe()
+            try:
+                self.wfile.write(b"retry: 1000\n\n")
+                self.wfile.flush()
+                while True:
+                    try:
+                        kind, msg = q.get(timeout=10)
+                        self.wfile.write(f"event: {kind}\ndata: {msg}\n\n".encode())
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                engine.unsubscribe(q)
+
+    return H
+
+
+# =============================================================================== main
+def load_wiring(real):
+    if real:
+        from self_reward import real_wiring
+        return real_wiring()
+    return synthetic_wiring()
+
+
+def bench(wiring, n, compare):
+    """Run the story with no pacing and no clients; report ticks/sec over n ticks (after training)."""
+    eng = Engine(wiring, tps=0, compare=compare, paused=True)
+    time.sleep(0.5)
+    eng.control({"cmd": "speed", "tps": 0})
+    t0, k0 = time.time(), eng.tick
+    eng.control({"cmd": "resume"})
+    while eng.tick - k0 < n:
+        time.sleep(0.05)
+    dt = time.time() - t0
+    eng.control({"cmd": "pause"})
+    tt = np.array(eng.tick_time[-n:]) * 1000
+    print(f"{wiring.source}: {eng.tick - k0} ticks in {dt:.1f} s = {(eng.tick - k0) / dt:.1f} ticks/s "
+          f"(stage now {eng.stage}; frame build incl. value readout median {np.median(tt):.1f} ms)"
+          f"{' with comparison brain' if compare else ''}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--real", action="store_true", help="FlyWire v783 mushroom body (mb_wiring_flywire783.npz)")
+    ap.add_argument("--port", type=int, default=8792)
+    ap.add_argument("--seed", type=int, default=None, help="first run's seed (default: from the clock)")
+    ap.add_argument("--tps", type=float, default=8.0, help="ticks per second (0 = as fast as possible)")
+    ap.add_argument("--page", default="demo_show_live.html", help="file served at /")
+    ap.add_argument("--compare", action="store_true", help="run a loop-cut comparison brain in lockstep")
+    ap.add_argument("--route", default="journey", help=f"roam_sim.ROUTES key: {list(R.ROUTES)}")
+    ap.add_argument("--variant", default="strict", choices=("strict", "natural"))
+    ap.add_argument("--body", default="sim", choices=("sim", "real"))
+    ap.add_argument("--paused", action="store_true", help="start paused")
+    ap.add_argument("--loop", action="store_true", help="restart with a new seed 20 s after each run ends")
+    ap.add_argument("--bench", type=int, default=0, help="measure ticks/sec over N ticks and exit")
+    a = ap.parse_args()
+    wiring = load_wiring(a.real)
+    if a.bench:
+        bench(wiring, a.bench, a.compare)
+        return
+    eng = Engine(wiring, tps=a.tps, seed=a.seed, compare=a.compare, route=a.route, variant=a.variant,
+                 body=a.body, loop=a.loop, paused=a.paused)
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(eng, a.page))
+    srv.daemon_threads = True
+    print(f"demo_live: {wiring.source} wiring, http://localhost:{a.port}/  (debug: /debug, stream: /events)",
+          flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())
