@@ -1,2 +1,3 @@
 - [Hackathon baseline requirement](hackathon-baseline-requirement.md) — submission needs measure + model result + standard baseline result on the same task
 - [Commit, push and memory in repo](memory-folder-in-repo.md) — push to main continuously as pieces finish, always with memory/ copied in
+- [Eyes descriptor: sim vs real](eyes-descriptor-sim-vs-real.md) — cnn vs colour-hybrid behave oppositely in sim and on real photos; check on the robot
