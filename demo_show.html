@@ -22,8 +22,8 @@ html, body { margin:0; height:100%; background:var(--paper); overflow:hidden; co
 #pick { display:flex; gap:22px; align-items:center; font-family:var(--mono); font-size:14px; color:var(--ink2); padding-top:4px; }
 #pick label { display:flex; gap:8px; align-items:center; }
 select { font-family:var(--mono); font-size:14px; color:var(--ink); background:transparent; border:0; border-bottom:1px solid var(--ink2); border-radius:0; padding:2px 2px; }
-#world { position:absolute; left:40px; top:110px; width:1250px; height:850px; overflow:hidden; background:var(--paper2); outline:1px solid var(--ink); }
-#gl { position:absolute; left:0; top:0; width:1250px; height:850px; display:block; }
+#world { position:absolute; left:40px; top:110px; width:1250px; height:820px; overflow:hidden; background:var(--paper2); outline:1px solid var(--ink); }
+#gl { position:absolute; left:0; top:0; width:1250px; height:820px; display:block; }
 #fade { position:absolute; inset:0; background:var(--paper); opacity:0; pointer-events:none; }
 .view { position:absolute; overflow:hidden; pointer-events:none; }
 .vlab { position:absolute; left:16px; top:12px; font-family:var(--mono); font-size:15px; color:var(--ink); background:rgba(239,233,220,0.86); padding:3px 7px; }
@@ -34,9 +34,9 @@ select { font-family:var(--mono); font-size:14px; color:var(--ink); background:t
 .cam span { display:block; font-family:var(--mono); font-size:13px; color:var(--ink2); margin-top:4px; }
 .ff { position:absolute; left:16px; top:46px; font-family:var(--mono); font-size:14px; color:var(--ink2); background:rgba(239,233,220,0.86); padding:2px 7px; opacity:0; }
 .lab { position:absolute; left:0; top:0; white-space:nowrap; transform:translate(-50%,-100%); font-family:var(--mono); font-size:16px; color:var(--ink);
-  font-weight:500; will-change:transform,opacity; padding-bottom:22px; }
+  font-weight:650; will-change:transform,opacity; padding-bottom:22px; }
 .lab::after { content:""; position:absolute; left:50%; bottom:2px; height:18px; border-left:1px solid var(--ink); opacity:0.7; }
-.lab .v { color:var(--ink2); margin-left:6px; }
+.lab .v { color:var(--ink); font-weight:400; margin-left:6px; }
 .lab.dog { padding-bottom:0; } .lab.dog::after { display:none; }
 .lab.us { color:var(--us); } .lab.self { color:var(--self); } .lab.mute { color:var(--ink2); }
 .verdict { position:absolute; left:16px; bottom:12px; font-family:var(--mono); font-size:16px; color:var(--ink); background:rgba(239,233,220,0.9); padding:4px 8px; opacity:0; white-space:nowrap; }
@@ -44,7 +44,7 @@ select { font-family:var(--mono); font-size:14px; color:var(--ink); background:t
 #card { position:absolute; left:0; right:0; top:0; bottom:0; pointer-events:none; display:flex; align-items:center; justify-content:center; opacity:0; }
 #card .txt { position:relative; font-size:50px; font-weight:500; letter-spacing:-0.3px; }
 #card .num { font-family:var(--mono); font-size:22px; color:var(--ink2); margin-right:18px; vertical-align:middle; }
-#capbox { position:absolute; left:40px; top:972px; width:1250px; height:100px; }
+#capbox { position:absolute; left:40px; top:952px; width:1250px; height:100px; }
 #segs { display:flex; gap:0; height:22px; align-items:flex-end; border-bottom:1px solid var(--rule); }
 .seg { flex:1; height:22px; position:relative; cursor:pointer; }
 .seg i { position:absolute; left:0; right:0; bottom:-1px; height:2px; }
@@ -863,7 +863,7 @@ class World {
 
 // ============================================================ layout, views, overlay
 const stageEl = document.getElementById("stage"), worldEl = document.getElementById("world"), viewsEl = document.getElementById("views");
-const WW = 1250, WH = 850;
+const WW = 1250, WH = 820;
 let SCALE = 1;
 function fitStage() {
   const s = Math.min(innerWidth / 1920, innerHeight / 1080); SCALE = s;

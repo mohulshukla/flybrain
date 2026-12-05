@@ -1401,6 +1401,7 @@ def run_walk(wiring: MBWiring, seed=0, variant="natural", on_event=None, realism
     di, ds = stats.dop_innate - d0[0], stats.dop_self - d0[1]
     out["dop_after_train"] = {"innate": di, "self": ds, "self_frac": ds / max(di + ds, 1e-12)}
     # ---- tests, learning OFF; random side and independent random distances (sim coordinates)
+    body.foods, body.climb = (), False  # no eating / climbing in tests (as demo_live): scoring is by reaching
     for tname, tgt, oth in tests:
         side = g.choice([-1, 1])
         pos_t = (side * g.uniform(0.35, 0.5), -oy + g.uniform(1.0, 1.4))

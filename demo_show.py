@@ -573,20 +573,32 @@ TEMPLATE_LIVE = r"""<!DOCTYPE html>
 <style>
 /*__CSS__*/
 /* live page additions */
-#status { font-size:14px; color:var(--ink2); text-align:right; line-height:1.4; }
+#status { font-size:14px; color:var(--ink3); text-align:right; white-space:nowrap; }
 #wait { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:var(--paper); font-size:20px; color:var(--ink2); gap:10px; }
 #wait b { color:var(--ink); font-weight:500; font-size:26px; }
 #wait code { font-family:ui-monospace, Menlo, monospace; font-size:16px; color:var(--ink); }
 #wait a { color:var(--ink); }
 #montage .grid { grid-template-columns:repeat(4, auto); gap:10px 18px; }
 .tile .tn { width:auto; font-size:13px; }
-#tests { border-top:1px solid var(--rule); }
-.tr { display:flex; gap:10px; height:27px; align-items:center; font-size:15px; border-bottom:1px solid var(--paper2); }
-.tr .nm { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.tr .rs { font-size:14px; color:var(--ink2); white-space:nowrap; }
-.tr .rs.on { color:var(--ink); }
+#right { display:flex; flex-direction:column; align-items:flex-end; gap:6px; }
+#cmpnote { font-size:13px; color:var(--ink3); margin-left:10px; }
+#side .ctrs { padding-bottom:6px; }
+#side .ctr .n { font-size:34px; }
+#side .gh { font-size:17px; margin:12px 0 4px; }
+#g1 { height:250px; } #g2 { height:78px; }
+table.tb { width:100%; border-collapse:collapse; font-size:14.5px; table-layout:auto; }
+.tb th { font-weight:400; font-size:12.5px; color:var(--ink3); text-align:left; padding:0 0 3px; border-bottom:1px solid var(--rule); white-space:nowrap; }
+.tb td { height:21px; padding:0 8px 0 0; border-bottom:1px solid var(--paper2); white-space:nowrap; }
+.tb td.nm { width:1%; padding-right:16px; }
+.tb .num { text-align:right; width:64px; padding-right:0; padding-left:10px; }
+.tb .dot { display:inline-block; width:9px; height:9px; margin-right:8px; }
+.tb td.st { color:var(--ink3); font-size:13.5px; } .tb td.st.a { color:var(--us); } .tb td.st.c { color:var(--self); }
+.tb .cmpc { color:var(--ink2); }
+.tb .ctl { font-size:12px; color:var(--ink3); font-weight:400; margin-left:6px; }
+.tb td.rs { color:var(--ink); font-size:14px; }
+.tb tr.head td { height:27px; font-size:15.5px; font-weight:600; }
+#fn { font-size:12px; line-height:1.35; margin-top:auto; padding-top:6px; }
 #foot select, #foot button { font-size:13px; }
-#g1 { height:262px; } #g2 { height:96px; } .lr { height:25px; } .gh { margin-top:12px; } #fn { font-size:12px; line-height:1.35; }
 #foot .sp { flex:1; }
 #foot.pin { opacity:1; }
 .view.placing { cursor:crosshair; pointer-events:auto; }
@@ -599,7 +611,7 @@ TEMPLATE_LIVE = r"""<!DOCTYPE html>
       <div class="title">Self-rewarding fly brain, live</div>
       <div class="sub" id="subtitle">Waiting for the simulation</div>
     </div>
-    <div id="status"></div>
+    <div id="right"><div id="pick"><label>Compare with <select id="cmp"><option value="none">nothing</option><option value="cut">loop-cut copy</option><option value="mlp">small neural network (restarts the run)</option><option value="lineartd">linear TD (restarts the run)</option></select></label><span id="cmpnote"></span></div><div id="status"></div></div>
   </div>
   <div id="world">
     <canvas id="gl"></canvas>
@@ -625,10 +637,10 @@ TEMPLATE_LIVE = r"""<!DOCTYPE html>
     <canvas class="g" id="g1"></canvas>
     <div class="gh">Reward signal (dopamine) <span id="g2note"></span></div>
     <canvas class="g" id="g2"></canvas>
-    <div class="gh">What it has worked out so far <span id="lnote"></span></div>
-    <div id="learn"></div>
-    <div class="gh">Tests, learning off <span id="tnote"></span></div>
-    <div id="tests"></div>
+    <div class="gh">What it has worked out so far</div>
+    <table class="tb" id="learn"></table>
+    <div class="gh">Tests in the patio, learning off</div>
+    <table class="tb" id="tests"></table>
     <div id="fn"></div>
   </div>
   <div id="foot">
@@ -636,7 +648,6 @@ TEMPLATE_LIVE = r"""<!DOCTYPE html>
     <button id="bStep">Step</button>
     <label>Speed <select id="speed"><option value="2">2 ticks/s</option><option value="4">4 ticks/s</option><option value="8">8 ticks/s</option><option value="16">16 ticks/s</option><option value="40">40 ticks/s</option><option value="0">as fast as it can</option></select></label>
     <button id="bCut">Cut the self-reward loop</button>
-    <button id="bCmp">Compare with a loop-cut copy</button>
     <button id="bSkip">Skip this stage</button>
     <label>Place <select id="place"><option value="">nothing</option></select></label>
     <button id="bRemove">Remove it</button>
@@ -703,6 +714,7 @@ function resetAll(h) {
   for (const c of h.history || []) addCompact(c);
   for (const m of h.marks || []) addMark(m, true);
   STATE = h.state || {};
+  syncSel();
   if (h.last) addFrame(h.last, true);
   buildSegs(); buildLearn(); buildTests(); buildPlace(); setStatic();
   if (H.length < 3 && cur) card = {st: cur.st, text: cur.cap, at: performance.now()};
@@ -710,6 +722,7 @@ function resetAll(h) {
   document.getElementById("wait").style.display = "none";
 }
 function addCompact(c) {
+  if (c.cvm === undefined) c.cvm = cvMap(c.cv);
   H.push(c);
   if (c.di > maxDi) maxDi = c.di;
   if (c.ds > LIVE.selfFrac * maxDi && c.ds > 0) selfCount++;
@@ -729,6 +742,7 @@ function addMark(m, quiet) {
   MARKS.push(m);
   if (m.kind === "stage" && !quiet) card = {st: m.st, text: m.cap, at: performance.now()};
   if (m.kind === "putdown" || m.kind === "stage") trail = [];
+  if (m.kind === "test_result" && !quiet && m.cmp && m.cmp.path && m.cmp.path.length > 1) CMP_PATH = {path: m.cmp.path, at: performance.now()};
   if (m.kind === "putdown") for (const o of m.ob || []) if (firstSeen[o[0]] == null) firstSeen[o[0]] = m.st;
   if (m.kind === "values" && m.st === "train") { crossed = {}; for (const c of H) noteCrossing(c); }
   dirtySide = true;
@@ -739,12 +753,13 @@ function addFrame(f, quiet) {
   lastFrameWall = now;
   if (STATE.tps > 0) interval = Math.min(interval, 1000 / STATE.tps * 1.15);
   prev = cur; cur = f; curAt = now;
-  if (!quiet) addCompact({tick: f.tick, st: f.st, di: f.di, ds: f.ds, su: f.su, v: f.v, cv: f.cmp ? f.cmp.v : null, cut: f.cut});
+  if (!quiet) addCompact({tick: f.tick, st: f.st, di: f.di, ds: f.ds, su: f.su, v: f.v, cvm: cvMap(f.cmp), cut: f.cut});
   for (const n of f.seen || []) if (firstSeen[n] == null) firstSeen[n] = f.st;
   if (f.k === "look" && f.img) { trainTiles.push({img: f.img, su: f.su}); if (trainTiles.length > LIVE.maxTiles) trainTiles.shift(); MONT_DIRTY = true; }
   if (f.dog && f.k !== "look") { trail.push([f.dog[0], f.dog[1]]); if (trail.length > 4000) trail.shift(); }
   if (f.di > 0) flash = {col: US, k: 1, at: now};
   else if (f.ds > LIVE.selfFrac * maxDi && f.ds > 0) flash = {col: SELF, k: clamp(f.ds / Math.max(0.3, maxDi)), at: now};
+  if (!quiet && (f.ate || f.eaten || f.act === "climb") && f.k !== "look") noteEat(f, prev, now);
   if (f.dog && prev && prev.dog && Math.hypot(f.dog[0] - prev.dog[0], f.dog[1] - prev.dog[1]) > 0.25) prev = null;  // put down: no slide
   pendingImg = f.img;
   dirtyG = dirtySide = true;
@@ -756,7 +771,7 @@ function ingest(type, d) {
   if (!HELLO || (d.run != null && HELLO.run != null && d.run !== HELLO.run && type !== "state")) return;
   if (type === "frame") addFrame(d);
   else if (type === "mark") addMark(d);
-  else if (type === "state") { STATE = d; dirtySide = true; }
+  else if (type === "state" || type === "heartbeat") { STATE = d; syncSel(); dirtySide = true; }
 }
 
 // ---- source: Server-Sent Events from demo_live.py (same origin first, then localhost:8792)
@@ -767,20 +782,21 @@ function connect(base) {
   SERVER = base;
   document.getElementById("waitsrc").textContent = "Listening on " + (base || location.origin) + "/events";
   es = new EventSource(base + "/events");
-  for (const t of ["hello", "frame", "mark", "state"]) es.addEventListener(t, e => { try { ingest(t, JSON.parse(e.data)); } catch (err) { console.error(err); } });
+  for (const t of ["hello", "frame", "mark", "state", "heartbeat"]) es.addEventListener(t, e => { try { ingest(t, JSON.parse(e.data)); } catch (err) { console.error(err); } });
   es.onopen = () => { connected = true; dirtySide = true; };
   es.onerror = () => { connected = false; dirtySide = true;
-    if (!HELLO && base === "" && !Q.get("server")) connect(LIVE.fallback); };
+    if (!HELLO && base === "" && !Q.get("server")) return connect(LIVE.fallback);
+    if (es.readyState === 2) setTimeout(() => connect(SERVER), 2000); };   // closed for good: reconnect ourselves
 }
 let connected = false;
 function control(cmd) {
   return fetch(SERVER + "/control", {method: "POST", body: JSON.stringify(cmd)}).then(r => r.json())
-    .then(j => { if (j.state) { STATE = j.state; dirtySide = true; } return j; }).catch(e => console.warn("control failed", e));
+    .then(j => { if (j.state) { STATE = j.state; syncSel(); dirtySide = true; } return j; }).catch(e => console.warn("control failed", e));
 }
 
 // ============================================================ 3D
 const stageEl = document.getElementById("stage"), worldEl = document.getElementById("world"), viewsEl = document.getElementById("views");
-const WW = 1250, WH = 850;
+const WW = 1250, WH = 820;
 let SCALE = 1;
 const renderer = new THREE.WebGLRenderer({canvas: document.getElementById("gl"), antialias: true, powerPreference: "high-performance"});
 renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -795,6 +811,28 @@ function fitStage() {
   dirtyG = true;
 }
 let flash = null, pendingImg = null, MONT_DIRTY = false;
+// ---- eating (cosmetic, 3D only; the streamed pose is untouched): climb/lean into a container or dip to the floor,
+// the fruit vanishes at the bite, then one backflip. Uses the stream's act/ate/from when present, else infers the
+// fruit (it disappears from obx on the eating tick) and its container (obx inside-name).
+const EAT_T = {climb: 1.5, dip: 0.6, flip: 0.6};
+const FRUITS = ["apple", "orange", "plum"];
+let EAT = null;
+let CMP_PATH = null;   // the comparison learner's own walk in the last test (from the test_result mark), shown for a few seconds
+const CMP_PATH_SEC = 6;
+const eIO = x => { x = clamp(x); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+function noteEat(f, pf, now) {
+  if (EAT && (now - EAT.at) / 1000 < EAT.dur) return;            // one at a time: an eat during a climb or flip is not re-animated
+  const before = (pf && pf.obx) || [], after = f.obx || [];
+  let name = f.eaten || (typeof f.ate === "string" ? f.ate : null);
+  if (!name) { const gone = before.find(o => FRUITS.includes(o[0]) && !after.some(q => q[0] === o[0])); if (gone) name = gone[0]; }
+  if (!name && f.dog) { let bd = 0.4; for (const o of before.concat(after)) if (FRUITS.includes(o[0])) { const dd = Math.hypot(o[1] - f.dog[0], o[2] - f.dog[1]); if (dd < bd) { bd = dd; name = o[0]; } } }
+  const o = before.find(q => q[0] === name) || after.find(q => q[0] === name);
+  if (!o) return;
+  const cont = f.from || o[4] || null, cz = cont ? (LIFT[cont] || 0.02) + ((before.find(q => q[0] === cont) || [])[4] ? 0.008 : 0) : 0;
+  const climb = f.act ? f.act === "climb" : !!cont;
+  EAT = {at: now, name, cont, climb, p: {x: o[1], y: o[2], z: cz}, dur: (climb ? EAT_T.climb : EAT_T.dip) + EAT_T.flip};
+  if (f.su || f.di > 0) flash = {col: US, k: 1, at: now + 550 * (climb ? EAT_T.climb : EAT_T.dip)};   // the sugar tick lands with the bite
+}
 
 // container lift: where something sitting inside / on it rests
 const LIFT = {mat: 0.008, bowl: 0.012, cup: 0.045, box: 0.14};
@@ -817,6 +855,9 @@ class LiveWorld {
     this.trailGeo = new THREE.BufferGeometry(); this.trailGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3 * 4000), 3));
     this.trail = new THREE.Line(this.trailGeo, new THREE.LineDashedMaterial({color: new THREE.Color(INK), dashSize: 0.025, gapSize: 0.018, transparent: true, opacity: 0.45}));
     this.trail.frustumCulled = false; sc.add(this.trail);
+    this.cpGeo = new THREE.BufferGeometry(); this.cpGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3 * 2000), 3));
+    this.cpM = new THREE.LineDashedMaterial({color: new THREE.Color(INK2), dashSize: 0.012, gapSize: 0.02, transparent: true, opacity: 0.4});
+    this.cp = new THREE.Line(this.cpGeo, this.cpM); this.cp.frustumCulled = false; this.cp.visible = false; sc.add(this.cp);
     this.camera = new THREE.PerspectiveCamera(38, WW / WH, 0.05, 40);
     this.cam = null; this.gait = 0; this.labels = {};
   }
@@ -858,6 +899,27 @@ class LiveWorld {
     dg.body.position.y = moving ? 0.003 * Math.abs(Math.sin(this.gait)) : 0;
     dg.legs.forEach((Lg, i) => { const ph = this.gait * 2 + ((i === 0 || i === 3) ? 0 : PI);
       Lg.hip.rotation.z = amp * Math.sin(ph) * (i < 2 ? 1 : -1); Lg.knee.rotation.z = (i < 2 ? -0.35 : 0.35); });
+    dg.body.rotation.z = 0; dg.body.position.x = 0; dg.head.rotation.z = 0;
+    let eatQ = null;
+    if (EAT) {
+      const u = (now - EAT.at) / 1000, cd = EAT.climb ? EAT_T.climb : EAT_T.dip;
+      if (u >= EAT.dur) EAT = null;
+      else if (u < cd) {   // climb onto the rim / lean in, head dips, bite at q = 0.55
+        const q = u / cd; eatQ = q;
+        const env = q < 0.25 ? eIO(q / 0.25) : q > 0.75 ? eIO((1 - q) / 0.25) : 1, dip = q > 0.3 && q < 0.7 ? Math.sin(PI * (q - 0.3) / 0.4) : 0;
+        let want = Math.atan2(EAT.p.y - y, EAT.p.x - x), dh = Math.atan2(Math.sin(want - h), Math.cos(want - h));
+        dg.root.rotation.y = h + dh * env;
+        if (EAT.climb) {
+          dg.body.rotation.z = 0.38 * env; dg.body.position.y = 0.035 * env;
+          dg.legs.forEach((Lg, i) => { Lg.hip.rotation.z = i < 2 ? 1.0 * env : -0.25 * env; Lg.knee.rotation.z = i < 2 ? -0.35 * (1 - env) : 0.35; });
+          dg.head.rotation.z = -0.55 * env - 0.5 * dip;
+        } else { dg.body.rotation.z = -0.12 * dip; dg.head.rotation.z = -0.7 * dip; }
+      } else {             // one backflip about the pitch axis, pivoting at the body's centre, landing in the same pose
+        const q = (u - cd) / EAT_T.flip, th = 2 * PI * eIO(q), jump = 0.12 * Math.sin(PI * q), c = 0.09;
+        dg.body.rotation.z = th; dg.body.position.x = c * Math.sin(th); dg.body.position.y = c + jump - c * Math.cos(th);
+        dg.legs.forEach((Lg, i) => { Lg.hip.rotation.z = (i < 2 ? 0.7 : -0.7) * Math.sin(PI * q); });
+      }
+    }
     dg.coneM.opacity = 0.05; dg.edges.material.opacity = 0.22;
     dg.root.updateMatrixWorld(true);
     const hp = new THREE.Vector3(); dg.head.getWorldPosition(hp);
@@ -870,6 +932,9 @@ class LiveWorld {
       const m = this.obj(n); m.visible = true; m.position.set(ox, z, -oy);
       if (n === "card") m.rotation.y = Math.atan2(-(x - ox), (y - oy)) + PI;
     }
+    if (EAT && eatQ != null && eatQ < 0.55 && !pos[EAT.name]) {   // the fruit stays until the bite
+      const m = this.obj(EAT.name); m.visible = true; m.position.set(EAT.p.x, EAT.p.z, -EAT.p.y);
+    }
     const vi = n => { const j = NAMES.indexOf(n); return j < 0 ? null : cur.v[j]; };
     for (const [n, p] of Object.entries(pos)) {
       const v = vi(n), top = p.z + ((CAT[n] && CAT[n].r) || 0.1) * (n === "mat" ? 0.1 : n === "bowl" ? 0.5 : 1.4) + 0.06;
@@ -879,8 +944,9 @@ class LiveWorld {
     // ---- line of sight to the biggest thing it sees; brightens with dopamine (ochre = from us, green = from itself)
     let target = null, best = 0;
     for (const L of cur.look || []) if (pos[L.n] && L.s > best) { best = L.s; target = L.n; }
+    if (EAT && eatQ != null && eatQ < 0.55) { target = EAT.name; if (!pos[target]) pos[target] = EAT.p; }
     let k = 0, col = INK;
-    if (flash) { k = flash.k * (1 - clamp((now - flash.at) / 1000 / LIVE.flashSec)); col = flash.col; }
+    if (flash && now >= flash.at) { k = flash.k * (1 - clamp((now - flash.at) / 1000 / LIVE.flashSec)); col = flash.col; }
     if (target && dg.root.visible) {
       const p = pos[target], b = new THREE.Vector3(p.x, p.z + 0.06, -p.y), s = hp.clone(), d = b.sub(s), len = d.length();
       this.gaze.visible = true; this.gaze.position.copy(s).addScaledVector(d, 0.5);
@@ -893,6 +959,13 @@ class LiveWorld {
     for (let i = 0; i < n; i++) P.setXYZ(i, trail[trail.length - n + i][0], 0.004, -trail[trail.length - n + i][1]);
     if (n > 0 && cur.dog) { P.setXYZ(n - 1, x, 0.004, -y); }
     this.trailGeo.setDrawRange(0, n); P.needsUpdate = true; this.trail.computeLineDistances(); this.trail.visible = n > 1 && dg.root.visible;
+    // ---- the comparison learner's own test walk (faint, dotted), fading out
+    if (CMP_PATH && (now - CMP_PATH.at) / 1000 < CMP_PATH_SEC) {
+      if (this.cp._src !== CMP_PATH) { const Pp = this.cpGeo.attributes.position, m = Math.min(2000, CMP_PATH.path.length);
+        for (let i = 0; i < m; i++) Pp.setXYZ(i, CMP_PATH.path[i][0], 0.005, -CMP_PATH.path[i][1]);
+        this.cpGeo.setDrawRange(0, m); Pp.needsUpdate = true; this.cp.computeLineDistances(); this.cp._src = CMP_PATH; }
+      this.cp.visible = true; this.cpM.opacity = 0.5 * (1 - clamp(((now - CMP_PATH.at) / 1000 - CMP_PATH_SEC + 1.5) / 1.5));
+    } else this.cp.visible = false;
     // ---- calm follow camera
     const f = {tx: lerp(0, x, 0.4), ty: lerp(0.6, y, 0.35), dist: 2.75, az: 0.36, el: 0.6};
     if (!this.cam) this.cam = Object.assign({}, f);
@@ -1005,7 +1078,11 @@ function updateCaption() {
     if (cur.ate) sub = "It touched the apple" + (cur.su ? " and got sugar." : ".");
   }
   if (STATE.done) { const dm = MARKS.filter(m => m.kind === "done").pop();
-    sub = dm ? `Run finished. It reached the test's named target first in ${dm.passed} of ${dm.n_tests} tests.` : "Run finished."; }
+    if (dm) {
+      const hl = (HELLO.tests || []).find(t => t[0] === HEADLINE), hw = f => f == null ? "reached neither" : "went to the " + grpName(f === "target" ? hl[1] : hl[2]);
+      sub = "Run finished. Fly brain: " + (hl ? `main test, ${hw(dm.headline)}; ` : "") + `target first in ${dm.passed} of ${dm.n_tests} tests.`;
+      if (dm.cmp) sub += ` ${((CMP_KINDS[dm.cmp.kind] ? CMP_KINDS[dm.cmp.kind].name : dm.cmp.label) || "").replace(/^./, c => c.toUpperCase())}: ` + (hl ? `main test, ${hw(dm.cmp.headline)}; ` : "") + `${dm.cmp.passed} of ${dm.cmp.n_tests}.`;
+    } else sub = "Run finished."; }
   setText("capsub", sub);
 }
 
@@ -1020,122 +1097,184 @@ function fitCanvas(cv) {
   if (cv.width !== W || cv.height !== Hh) { cv.width = W; cv.height = Hh; }
   const g = cv.getContext("2d"); g.setTransform(px, 0, 0, px, 0, 0); g.clearRect(0, 0, w, h); return {g, w, h};
 }
-function stageRuns() {  // [{st, a, b}] in tick order
-  const out = [];
-  for (const c of H) { const l = out[out.length - 1]; if (!l || l.st !== c.st) out.push({st: c.st, a: c.tick, b: c.tick}); else l.b = c.tick; }
+// ---- comparison learners. The stream's `cmp` may be null, one {label, v, di, ds, ...}, a list of those, or a dict keyed by label.
+function cmpList(x) {
+  if (!x) return [];
+  if (Array.isArray(x)) return x.filter(o => o && typeof o === "object").map((o, i) => Object.assign({label: "comparison " + (i + 1)}, o));
+  if (Array.isArray(x.v)) return [Object.assign({label: "loop-cut copy"}, x)];
+  return Object.entries(x).map(([k, o]) => Array.isArray(o) ? {label: k, v: o} : Object.assign({label: k}, o));
+}
+// compact history `cv`: null, one array (loop-cut copy), or {label: v-array}
+function cvMap(cv) {
+  if (!cv) return null;
+  if (Array.isArray(cv) && typeof cv[0] === "number") return {"loop-cut copy": cv};
+  const out = {}; for (const o of cmpList(cv)) if (o.v) out[o.label] = o.v; return Object.keys(out).length ? out : null;
+}
+// demo_live.py runs at most one comparison learner at a time: state.compare = null | "cut" | "mlp" | "lineartd"
+const CMP_KINDS = {cut: {name: "loop-cut copy"}, mlp: {name: "small neural network"}, lineartd: {name: "linear TD"}};
+let SEL = "none";
+const cmpName = () => (CMP_KINDS[SEL] || {name: "comparison"}).name;
+function selLabel(c) { const l = Object.keys(c || {}); return SEL === "none" ? null : (l[0] || null); }
+function selValues(c) { const m = c && c.cvm; if (!m) return null; const l = selLabel(m); return l ? m[l] : null; }
+function syncSel() { const k = STATE.compare === true ? "cut" : STATE.compare; SEL = CMP_KINDS[k] ? k : "none"; }
+
+function stageRuns() {  // [{st, a, b}] in tick order; consecutive test stages merged into one band
+  const out = [], key = st => (HELLO.tests || []).some(t => t[0] === st) ? "tests" : st;
+  for (const c of H) { const k = key(c.st), l = out[out.length - 1]; if (!l || l.k !== k) out.push({k, st: c.st, a: c.tick, b: c.tick}); else l.b = c.tick; }
   return out;
 }
+const GL = 36, GR = 128;   // graph margins: left axis, right direct labels
+function xMap(w) {
+  const t0 = H.length ? H[0].tick : 0, t1 = Math.max(t0 + 60, H.length ? H[H.length - 1].tick : 0);
+  return {t0, t1, X: t => GL + (w - GL - GR) * (t - t0) / Math.max(1, t1 - t0)};
+}
+function spread(items, lo, hi, gap) {   // de-collide label y positions inside [lo, hi]
+  items.sort((a, b) => a.y - b.y);
+  for (let i = 0; i < items.length; i++) items[i].ly = Math.max(items[i].y, i ? items[i - 1].ly + gap : lo);
+  for (let i = items.length - 1; i >= 0; i--) items[i].ly = Math.min(items[i].ly, i < items.length - 1 ? items[i + 1].ly - gap : hi);
+  return items;
+}
 function drawGraphs() {
-  const L = 34, Rm = 92;
+  const runs = H.length ? stageRuns() : [];
   {
-    const {g, w, h} = fitCanvas(g1), top = 22, bot = h - 20;
-    const t0 = H.length ? H[0].tick : 0, t1 = Math.max(t0 + 60, H.length ? H[H.length - 1].tick : 0);
-    const X = t => L + (w - L - Rm) * (t - t0) / Math.max(1, t1 - t0);
-    let vmax = 0.2; for (const c of H) for (const v of c.v) vmax = Math.max(vmax, v);
-    vmax = Math.ceil(vmax * 1.15 * 4) / 4;
-    const Y = v => bot - (bot - top) * clamp(v / vmax, -0.05, 1.05);
-    const runs = stageRuns();
-    g.font = FONT(11.5);
+    const {g, w, h} = fitCanvas(g1), top = 20, bot = h - 22, {t0, t1, X} = xMap(w);
+    let vmax = 0.2; for (const c of H) { for (const v of c.v) vmax = Math.max(vmax, v); const sv = selValues(c); if (sv) for (const v of sv) vmax = Math.max(vmax, v); }
+    vmax = Math.ceil(vmax * 1.1 * 4) / 4;
+    const Y = v => bot - (bot - top) * clamp(v / vmax, -0.03, 1.03);
+    // stage bands, numbered like the stage bar under the 3D view; numbers never overlap
+    g.font = FONT(12);
+    const nums = [];
     runs.forEach((r, i) => {
-      if (i % 2 === 1) { g.fillStyle = PAPER2; g.fillRect(X(r.a), top, X(r.b + 1) - X(r.a), bot - top); }
-      const lab = r.st === "train" ? "training" : r.st === "check" ? "check" : HELLO.route.includes(r.st) ? shortTitle(r.st).toLowerCase() : "test";
-      const wpx = X(r.b + 1) - X(r.a);
-      if (wpx > g.measureText(lab).width + 6) { g.fillStyle = INK3; g.fillText(lab, X(r.a) + 3, top - 7); }
+      const xa = X(r.a), xb = X(r.b + 1);
+      if (i % 2 === 1) { g.fillStyle = PAPER2; g.fillRect(xa, top, xb - xa, bot - top); }
+      const si = r.k === "tests" ? SEGS.length - 1 : segIndex(r.st);
+      if (si >= 0) nums.push({x: (xa + xb) / 2, t: String(si + 1)});
     });
-    g.strokeStyle = INK; g.lineWidth = 1; g.beginPath(); g.moveTo(L, top - 2); g.lineTo(L, bot); g.lineTo(w - Rm + 4, bot); g.stroke();
+    let lastX = -1e9; g.fillStyle = INK3; g.textAlign = "center";
+    for (const n of nums) { const x = Math.min(w - GR - 4, Math.max(n.x, lastX + 13)); g.fillText(n.t, x, top - 7); lastX = x; }
+    // axes
+    g.strokeStyle = INK; g.lineWidth = 1; g.beginPath(); g.moveTo(GL, top); g.lineTo(GL, bot); g.lineTo(w - GR, bot); g.stroke();
     g.fillStyle = INK2; g.textAlign = "right";
     const step = vmax > 2 ? 1 : vmax > 1 ? 0.5 : 0.25;
-    for (let v = 0; v <= vmax + 1e-9; v += step) { g.fillText(v.toFixed(2).replace(/0$/, ""), L - 5, Y(v) + 4); g.beginPath(); g.moveTo(L - 3, Y(v)); g.lineTo(L, Y(v)); g.stroke(); }
-    g.textAlign = "left"; g.fillText("tick " + t1, w - Rm - 40, bot + 15);
-    const thr = LIVE.thrFrac * appleRef();
-    if (MARKS.some(m => m.kind === "values" && m.st === "train")) {
-      g.setLineDash([2, 3]); g.strokeStyle = INK3; g.beginPath(); g.moveTo(L, Y(thr)); g.lineTo(w - Rm, Y(thr)); g.stroke(); g.setLineDash([]);
-    }
-    const ends = [];
-    const stepN = Math.max(1, Math.floor(H.length / 1400));
+    for (let v = 0; v <= vmax + 1e-9; v += step) { g.fillText(v === 0 ? "0" : v.toFixed(2).replace(/0$/, ""), GL - 6, Y(v) + 4); g.beginPath(); g.moveTo(GL - 3, Y(v)); g.lineTo(GL, Y(v)); g.stroke(); }
+    g.textAlign = "left"; g.fillStyle = INK3; g.fillText("tick " + t0, GL, bot + 16);
+    g.textAlign = "right"; g.fillText("tick " + (H.length ? H[H.length - 1].tick : 0), w - GR, bot + 16); g.textAlign = "left";
+    const hasRef = MARKS.some(m => m.kind === "values" && m.st === "train");
+    if (hasRef) { const thr = LIVE.thrFrac * appleRef(); g.setLineDash([2, 3]); g.strokeStyle = INK3; g.beginPath(); g.moveTo(GL, Y(thr)); g.lineTo(w - GR, Y(thr)); g.stroke(); g.setLineDash([]); }
+    // lines (solid = fly brain; dashed = selected comparison)
+    const stepN = Math.max(1, Math.floor(H.length / 1400)), ends = [];
+    const anySel = H.some(c => selValues(c));
     NAMES.forEach((n, j) => {
       if (firstSeen[n] == null && !H.some(c => c.v[j] > 0.05)) return;
-      for (const dashed of [false, true]) {
-        if (dashed && !H.some(c => c.cv)) continue;
+      for (const dashed of anySel ? [false, true] : [false]) {
         g.strokeStyle = lineCol(n); g.lineWidth = dashed ? 1.2 : 1.8; g.setLineDash(dashed ? [4, 3] : []); g.beginPath();
         let started = false;
-        for (let i = 0; i < H.length; i += stepN) { const c = H[i], v = dashed ? (c.cv ? c.cv[j] : null) : c.v[j];
+        for (let i = 0; i < H.length; i += stepN) { const c = H[i], sv = dashed ? selValues(c) : c.v, v = sv ? sv[j] : null;
           if (v == null) { started = false; continue; }
           if (!started) { g.moveTo(X(c.tick), Y(v)); started = true; } else g.lineTo(X(c.tick), Y(v)); }
         const lc = H[H.length - 1]; if (lc && !dashed) { g.lineTo(X(lc.tick), Y(lc.v[j])); ends.push({n, y: Y(lc.v[j]), v: lc.v[j]}); }
         g.stroke(); g.setLineDash([]);
       }
     });
-    ends.sort((a, b) => a.y - b.y); for (let i = 1; i < ends.length; i++) if (ends[i].y < ends[i - 1].y + 13) ends[i].y = ends[i - 1].y + 13;
+    // direct labels: near-zero lines share one grey label; the rest are spread apart with leader lines
+    const small = Math.max(0.03, 0.06 * vmax), lows = ends.filter(e => e.v < small), labs = ends.filter(e => e.v >= small);
+    if (lows.length === 1) labs.push(lows[0]);
+    else if (lows.length > 1) labs.push({n: null, y: Y(Math.max(...lows.map(e => e.v))), v: Math.max(...lows.map(e => e.v)), k: lows.length, names: lows.map(e => e.n)});
+    spread(labs, top + 4, bot, 15);
     g.font = FONT(12.5);
-    for (const e of ends) { g.fillStyle = lineCol(e.n); g.fillText(`${e.n} ${e.v.toFixed(2)}`, w - Rm + 8, e.y + 4); }
-    setText("g1note", H.some(c => c.cv) ? "dashed: loop-cut copy" : (MARKS.some(m => m.kind === "values" && m.st === "train") ? "dotted: 10% of the apple" : ""));
+    for (const e of labs) {
+      const xe = w - GR, xl = xe + 14;
+      g.strokeStyle = e.n ? lineCol(e.n) : INK3; g.lineWidth = 0.8; g.beginPath(); g.moveTo(xe + 2, e.y); g.lineTo(xl - 3, e.ly); g.stroke();
+      g.fillStyle = e.n ? lineCol(e.n) : INK3;
+      g.fillText(e.n ? `${e.n} ${e.v.toFixed(2)}` : `${e.k} others ≤ ${e.v.toFixed(2)}`, xl, e.ly + 4);
+    }
+    const notes = []; if (anySel) notes.push("dashed: " + cmpName()); else if (hasRef) notes.push("dotted: 10% of the apple");
+    setText("g1note", notes.join(", "));
   }
   {
-    const {g, w, h} = fitCanvas(g2), top = 6, bot = h - 16;
-    const t0 = H.length ? H[0].tick : 0, t1 = Math.max(t0 + 60, H.length ? H[H.length - 1].tick : 0);
-    const X = t => L + (w - L - Rm) * (t - t0) / Math.max(1, t1 - t0);
-    let m = 0.1; for (const c of H) m = Math.max(m, c.di + c.ds);
-    const S = v => (bot - top) * clamp(v / m);
-    const bw = Math.max(1, Math.min(2, (w - L - Rm) / Math.max(1, t1 - t0)));
-    for (const c of H) {
-      const x = X(c.tick), hu = S(c.di), hs = S(c.ds);
-      if (hu > 0.3) { g.fillStyle = US; g.fillRect(x - bw / 2, bot - hu, bw, hu); }
-      if (hs > 0.3) { g.fillStyle = SELF; g.fillRect(x - bw / 2, bot - hu - hs, bw, hs); }
+    // dopamine, summed per 2 px column; two strips (from itself above, from us below), each on a square-root scale
+    const {g, w, h} = fitCanvas(g2), top = 4, bot = h - 4, mid = (top + bot) / 2, {t0, t1, X} = xMap(w);
+    const cols = Math.max(1, Math.floor((w - GL - GR) / 2)), us = new Float32Array(cols), se = new Float32Array(cols);
+    for (const c of H) { const i = Math.min(cols - 1, Math.max(0, Math.floor((X(c.tick) - GL) / 2))); us[i] += c.di; se[i] += c.ds; }
+    let mu = 1e-9, ms = 1e-9; for (let i = 0; i < cols; i++) { mu = Math.max(mu, us[i]); ms = Math.max(ms, se[i]); }
+    const hh = mid - top - 3;
+    for (const r of runs.slice(1)) { const x = Math.round(X(r.a)) + 0.5; g.strokeStyle = RULE; g.lineWidth = 1; g.beginPath(); g.moveTo(x, top); g.lineTo(x, bot); g.stroke(); }
+    for (let i = 0; i < cols; i++) {
+      const x = GL + i * 2;
+      if (se[i] > 0) { const q = hh * Math.sqrt(se[i] / ms); g.fillStyle = SELF; g.fillRect(x, mid - 2 - q, 1.6, q); }
+      if (us[i] > 0) { const q = hh * Math.sqrt(us[i] / mu); g.fillStyle = US; g.fillRect(x, mid + 2, 1.6, q); }
     }
-    g.strokeStyle = INK; g.lineWidth = 1; g.beginPath(); g.moveTo(L, bot); g.lineTo(w - Rm + 4, bot); g.stroke();
-    g.font = FONT(12.5); g.fillStyle = US; g.fillText("from us", w - Rm + 8, top + 12); g.fillStyle = SELF; g.fillText("from itself", w - Rm + 8, top + 28);
+    g.strokeStyle = INK; g.lineWidth = 1; g.beginPath(); g.moveTo(GL, mid); g.lineTo(w - GR, mid); g.stroke();
+    g.font = FONT(12.5); g.fillStyle = SELF; g.fillText("from itself", w - GR + 14, top + hh / 2 + 5);
+    g.fillStyle = US; g.fillText("from us", w - GR + 14, mid + 2 + hh / 2 + 5);
+    setText("g2note", "bar height ∝ √dopamine");
   }
 }
 const learnEl = document.getElementById("learn"), testsEl = document.getElementById("tests");
-function buildLearn() {
-  learnEl.innerHTML = NAMES.map(n => `<div class="lr"><span class="dot" style="background:${lineCol(n)}"></span><span class="nm">${n}</span><span class="st" id="ls_${n}"></span><span class="bs" id="lv_${n}"></span></div>`).join("");
-}
-function buildTests() {
-  testsEl.innerHTML = (HELLO.tests || []).map(t => `<div class="tr"><span class="nm">${t[1].join(" in ")} or ${t[2].join(" in ")}</span><span class="rs" id="tr_${t[0]}"></span></div>`).join("");
-}
+let learnCols = null;
+function buildLearn() { learnCols = null; }
+// a test group is listed container first: ["bowl","orange"] reads "orange in a bowl"
+function grpName(x) { const a = Array.isArray(x) ? x : String(x).split("+"); return a.length === 1 ? a[0] : `${a[a.length - 1]} in a ${a[0]}`; }
+const HEADLINE = "headline";
+function testOrder() { const t = (HELLO.tests || []).slice(); t.sort((a, b) => (b[0] === HEADLINE) - (a[0] === HEADLINE)); return t; }
+function buildTests() { testsEl._sig = null; }
 function buildPlace() {
   document.getElementById("place").innerHTML = '<option value="">nothing</option>' + Object.keys(CAT).map(n => `<option value="${n}">${n}</option>`).join("");
 }
-function roomOf(st) { return ROOMS[(MARKS.find(m => m.kind === "stage" && m.st === st) || {}).room] ? ROOMS[(MARKS.find(m => m.kind === "stage" && m.st === st)).room].label.toLowerCase() : st; }
+function roomOf(st) { const m = MARKS.find(q => q.kind === "stage" && q.st === st); return m && ROOMS[m.room] ? ROOMS[m.room].label.toLowerCase() : st.replace(/_/g, " "); }
+function cmpVerdict(t) {   // the comparison learner's own walk of the same test (test_result mark), if the stream has it
+  const r = MARKS.find(m => m.kind === "test_result" && m.test === t[0]);
+  if (r && r.cmp && "first" in r.cmp) return r.cmp.first == null ? "neither, time ran out" : grpName(r.cmp.first === "target" ? t[1] : t[2]);
+  return "";
+}
 function updateSide() {
   if (!cur) return;
   const k = cur.cnt || {};
   setText("nUs", k.sugar ?? 0); setText("nUs2", "sugar, the only reward we give");
-  setText("nSelf", selfCount); setText("nSelf2", k.self_frac != null ? `${Math.round(100 * k.self_frac)}% of all dopamine so far` : "");
+  setText("nSelf", selfCount); setText("nSelf2", k.self_frac != null ? `${Math.round(100 * k.self_frac)}% of all its dopamine` : "");
   const thr = LIVE.thrFrac * appleRef(), hasRef = MARKS.some(m => m.kind === "values" && m.st === "train");
+  const cm = cvMap(cur.cmp), sl = selLabel(cm), sv = sl ? cm[sl] : null;
+  // what it has worked out: one table, aligned value columns
+  let rows = `<tr><th></th><th>status</th><th class="num">value</th>${sv ? `<th class="num cmpc">${cmpName()}</th>` : ""}</tr>`;
   NAMES.forEach((n, j) => {
     const v = cur.v[j];
     let s = "not shown yet", cls = "st";
-    if (n === "apple" && H.some(c => c.su)) { s = "worth something, we gave sugar with it"; cls = "st y a"; }
-    else if (hasRef && v > thr) { s = "worth something, worked out by itself" + (crossed[n] ? " in the " + roomOf(crossed[n]) : ""); cls = "st y c"; }
+    if (n === "apple" && H.some(c => c.su)) { s = "given sugar"; cls = "st a"; }
+    else if (hasRef && v > thr) { s = "worked out by itself" + (crossed[n] ? ", " + roomOf(crossed[n]) : ""); cls = "st c"; }
     else if (firstSeen[n] != null) s = "shown, not valued";
-    const el = document.getElementById("ls_" + n); if (el && el.textContent !== s) { el.textContent = s; el.className = cls; }
-    setText("lv_" + n, v.toFixed(2) + (cur.cmp ? "  cut " + cur.cmp.v[j].toFixed(2) : ""));
+    rows += `<tr><td class="nm"><span class="dot" style="background:${lineCol(n)}"></span>${n}</td><td class="${cls}">${s}</td><td class="num">${v.toFixed(2)}</td>${sv ? `<td class="num cmpc">${sv[j].toFixed(2)}</td>` : ""}</tr>`;
   });
-  for (const t of HELLO.tests || []) {
+  if (learnEl._h !== rows) { learnEl.innerHTML = rows; learnEl._h = rows; }
+  // tests: headline first
+  const showC = SEL !== "none";
+  let tr = `<tr><th></th><th>fly brain went to</th>${showC ? `<th>${cmpName()} went to</th>` : ""}</tr>`;
+  for (const t of testOrder()) {
     const r = MARKS.find(m => m.kind === "test_result" && m.test === t[0]);
-    let s = "", on = false;
-    if (r) { s = r.first == null ? "reached neither" : "went to the " + grp(r.first === "target" ? r.target : r.other); on = true; }
+    let s = "";
+    if (r) s = r.first == null ? "neither, time ran out" : grpName(r.first === "target" ? r.target : r.other);
     else if (cur.test === t[0]) s = "running";
-    const el = document.getElementById("tr_" + t[0]); if (el) { if (el.textContent !== s) el.textContent = s; el.className = "rs" + (on ? " on" : ""); }
+    tr += `<tr class="${t[0] === HEADLINE ? "head" : ""}"><td class="nm">${grpName(t[1])} or ${grpName(t[2])}${(HELLO.control_tests || []).includes(t[0]) ? ' <span class="ctl">control</span>' : ""}</td><td class="rs">${s}</td>${showC ? `<td class="rs cmpc">${cmpVerdict(t)}</td>` : ""}</tr>`;
   }
-  // status, buttons
-  const w = HELLO.wiring || {};
-  setText("status", `${connected ? "Live" : "Disconnected"}, run ${HELLO.run}, seed ${HELLO.seed}<br>tick ${cur.tick}, ${STATE.paused ? "paused" : (STATE.tps ? STATE.tps + " ticks/s" : "full speed")}${STATE.cut ? ", loop cut" : ""}`, true);
+  if (testsEl._h !== tr) { testsEl.innerHTML = tr; testsEl._h = tr; }
+  // quiet one-line status
+  const st = STATE.done ? "Run finished" : !connected ? "Reconnecting" : STATE.paused ? "Paused" : "Live";
+  setText("status", `${st}, run ${HELLO.run}, seed ${HELLO.seed}, tick ${cur.tick}` + (STATE.done || STATE.paused ? "" : `, ${STATE.tps ? STATE.tps + " ticks/s" : "full speed"}`));
   setText("vlab", cur.cut ? "fly brain, self-reward loop cut" : "fly brain");
   setText("bPause", STATE.paused ? "Resume" : "Pause");
   setText("bCut", STATE.cut ? "Restore the self-reward loop" : "Cut the self-reward loop");
-  setText("bCmp", STATE.compare ? "Stop comparing" : "Compare with a loop-cut copy");
+  const cs = document.getElementById("cmp"); if (document.activeElement !== cs && cs.value !== SEL) cs.value = SEL;
   const sp = document.getElementById("speed"); if (document.activeElement !== sp) sp.value = String(STATE.tps ?? 8);
 }
 function setStatic() {
   const w = HELLO.wiring || {};
   setText("subtitle", w.source && /FlyWire/.test(w.source) ? "Simulated dog, real fly wiring (FlyWire v783), learning as you watch" : "Simulated dog, synthetic fly-like wiring, learning as you watch");
   const fn = document.getElementById("fn");
-  fn.textContent = `Computed now by demo_live.py, nothing is precomputed or scripted. Seed ${HELLO.seed}, ${HELLO.variant} variant. ` +
-    `A value is the brain's response to the object seen alone at 0.5 m; sugar = 1. ` +
-    `"Worked out" means above ${Math.round(LIVE.thrFrac * 100)}% of the apple's value after reward training. Rooms are scenery; the brain sees only its camera strip.`;
+  let base = "";
+  const b = HELLO.baselines || HELLO.rates;
+  if (typeof b === "string") base = " " + b;
+  else if (b && typeof b === "object") base = " Measured over many seeds: " + Object.entries(b).map(([k, v]) => `${k} ${typeof v === "object" ? JSON.stringify(v) : v}`).join("; ") + ".";
+  fn.textContent = `Computed live by demo_live.py; nothing is precomputed. Seed ${HELLO.seed}. A value is the brain's response to the object alone at 0.5 m (sugar = 1). ` +
+    `"Worked out" = above ${Math.round(LIVE.thrFrac * 100)}% of the apple's value after training.` + base;
 }
 
 // ============================================================ controls
@@ -1144,7 +1283,7 @@ $("bPause").onclick = () => control({cmd: "toggle"});
 $("bStep").onclick = () => control({cmd: "step", n: 1});
 $("speed").onchange = e => control({cmd: "speed", tps: +e.target.value});
 $("bCut").onclick = () => control({cmd: "cut", on: !STATE.cut});
-$("bCmp").onclick = () => control({cmd: "compare", on: !STATE.compare});
+$("cmp").onchange = e => { const k = e.target.value; control(k === "none" ? {cmd: "compare", on: false} : {cmd: "compare", on: true, kind: k}); };
 $("bSkip").onclick = () => control({cmd: "skip"});
 $("bNew").onclick = () => control({cmd: "restart"});
 $("bSame").onclick = () => control({cmd: "restart", seed: HELLO ? HELLO.seed : undefined});
@@ -1165,7 +1304,7 @@ addEventListener("keydown", e => {
   if (e.code === "Space") { e.preventDefault(); control({cmd: "toggle"}); }
   else if (e.key === "s" || e.key === "ArrowRight") control({cmd: "step", n: 1});
   else if (e.key === "x") control({cmd: "cut", on: !STATE.cut});
-  else if (e.key === "c") control({cmd: "compare", on: !STATE.compare});
+  else if (e.key === "c") { const ks = ["none", "cut", "mlp", "lineartd"]; $("cmp").value = ks[(ks.indexOf(SEL) + 1) % ks.length]; $("cmp").onchange({target: $("cmp")}); }
   else if (e.key === "n") control({cmd: "skip"});
   else if (e.key === "R") control({cmd: "restart", seed: HELLO ? HELLO.seed : undefined});
   else if (e.key === "r") control({cmd: "restart"});
@@ -1193,7 +1332,7 @@ addEventListener("resize", fitStage);
 fitStage();
 connect(SERVER);
 requestAnimationFrame(loop);
-window.__live = {ingest, control, get state() { return {STATE, cur, H: H.length, MARKS: MARKS.length}; }};
+window.__live = {ingest, control, get state() { return {STATE, cur, H: H.length, MARKS: MARKS.length, EAT}; }};
 </script>
 </body>
 </html>
@@ -1223,8 +1362,8 @@ html, body { margin:0; height:100%; background:var(--paper); overflow:hidden; co
 #pick { display:flex; gap:22px; align-items:center; font-family:var(--mono); font-size:14px; color:var(--ink2); padding-top:4px; }
 #pick label { display:flex; gap:8px; align-items:center; }
 select { font-family:var(--mono); font-size:14px; color:var(--ink); background:transparent; border:0; border-bottom:1px solid var(--ink2); border-radius:0; padding:2px 2px; }
-#world { position:absolute; left:40px; top:110px; width:1250px; height:850px; overflow:hidden; background:var(--paper2); outline:1px solid var(--ink); }
-#gl { position:absolute; left:0; top:0; width:1250px; height:850px; display:block; }
+#world { position:absolute; left:40px; top:110px; width:1250px; height:820px; overflow:hidden; background:var(--paper2); outline:1px solid var(--ink); }
+#gl { position:absolute; left:0; top:0; width:1250px; height:820px; display:block; }
 #fade { position:absolute; inset:0; background:var(--paper); opacity:0; pointer-events:none; }
 .view { position:absolute; overflow:hidden; pointer-events:none; }
 .vlab { position:absolute; left:16px; top:12px; font-family:var(--mono); font-size:15px; color:var(--ink); background:rgba(239,233,220,0.86); padding:3px 7px; }
@@ -1235,9 +1374,9 @@ select { font-family:var(--mono); font-size:14px; color:var(--ink); background:t
 .cam span { display:block; font-family:var(--mono); font-size:13px; color:var(--ink2); margin-top:4px; }
 .ff { position:absolute; left:16px; top:46px; font-family:var(--mono); font-size:14px; color:var(--ink2); background:rgba(239,233,220,0.86); padding:2px 7px; opacity:0; }
 .lab { position:absolute; left:0; top:0; white-space:nowrap; transform:translate(-50%,-100%); font-family:var(--mono); font-size:16px; color:var(--ink);
-  font-weight:500; will-change:transform,opacity; padding-bottom:22px; }
+  font-weight:650; will-change:transform,opacity; padding-bottom:22px; }
 .lab::after { content:""; position:absolute; left:50%; bottom:2px; height:18px; border-left:1px solid var(--ink); opacity:0.7; }
-.lab .v { color:var(--ink2); margin-left:6px; }
+.lab .v { color:var(--ink); font-weight:400; margin-left:6px; }
 .lab.dog { padding-bottom:0; } .lab.dog::after { display:none; }
 .lab.us { color:var(--us); } .lab.self { color:var(--self); } .lab.mute { color:var(--ink2); }
 .verdict { position:absolute; left:16px; bottom:12px; font-family:var(--mono); font-size:16px; color:var(--ink); background:rgba(239,233,220,0.9); padding:4px 8px; opacity:0; white-space:nowrap; }
@@ -1245,7 +1384,7 @@ select { font-family:var(--mono); font-size:14px; color:var(--ink); background:t
 #card { position:absolute; left:0; right:0; top:0; bottom:0; pointer-events:none; display:flex; align-items:center; justify-content:center; opacity:0; }
 #card .txt { position:relative; font-size:50px; font-weight:500; letter-spacing:-0.3px; }
 #card .num { font-family:var(--mono); font-size:22px; color:var(--ink2); margin-right:18px; vertical-align:middle; }
-#capbox { position:absolute; left:40px; top:972px; width:1250px; height:100px; }
+#capbox { position:absolute; left:40px; top:952px; width:1250px; height:100px; }
 #segs { display:flex; gap:0; height:22px; align-items:flex-end; border-bottom:1px solid var(--rule); }
 .seg { flex:1; height:22px; position:relative; cursor:pointer; }
 .seg i { position:absolute; left:0; right:0; bottom:-1px; height:2px; }
@@ -2058,7 +2197,7 @@ class World {
 
 // ============================================================ layout, views, overlay
 const stageEl = document.getElementById("stage"), worldEl = document.getElementById("world"), viewsEl = document.getElementById("views");
-const WW = 1250, WH = 850;
+const WW = 1250, WH = 820;
 let SCALE = 1;
 function fitStage() {
   const s = Math.min(innerWidth / 1920, innerHeight / 1080); SCALE = s;
