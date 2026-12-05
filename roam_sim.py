@@ -18,12 +18,14 @@ DEFAULT STORY (--story walk, run_walk):
 
 WHO MOVES THE DOG: every motor command (forward / left / right / stop) in every room and test comes from
 brain_loop, i.e. from the brain's values of the parts the camera sees in the left / centre / right thirds
-(turn to the best third, forward when the centre is best; when nothing is valued either a search-turn in
-place (search="turn") or a brain-weighted random walk (search="explore"); nose-forward/stand/turn-away
+(turn to the best third, forward when the centre is best; when nothing is valued, the walk story's default
+search="explore": look around (a scan turn) first, then a brain-weighted random walk -- softmax over its own
+L/C/R values incl. sub-threshold ones, forward bias, momentum -- turning away from close things it does not
+value; search="turn" = the old search-turn in place; nose-forward/stand/turn-away
 after arriving). No waypoints, no scripted approach, no use of object positions in the loop.
 FIXED BODY REFLEXES (they move the dog without a brain command, as a real animal's would): the touch /
 arrival sequence (a few steps forward, stand, turn away, walk off after eating), the bite, the climb onto
-a container's rim (see CLIMB), and, in explore mode, the turn away after a bump. The brain decides only
+a container's rim (see CLIMB), and, in explore mode, the turn away after a bump and from close unvalued things ("not interested"). The brain decides only
 where to walk; the reflexes are the same in every run and both twins. Scripted: only where the dog is put down and which objects are in the room.
 Ground truth is used only inside SimBody (walls, collisions, eating fruit) and for scoring/replay.
 SUGAR: on an eating tick the sugar is paired ONLY with the view of the part at the mouth (mouth_part:
@@ -201,6 +203,11 @@ class LoopParams:
     explore_fwd: float = 1.0    # forward bias (logit)
     explore_mom: float = 1.5    # momentum: logit bonus for repeating the last explore choice
     explore_hold: int = 3       # ticks each explore choice is kept
+    scan_ticks: int = 0         # explore: look around first (search-turn this many ticks, stopped by anything
+                                # valued) at the start and after rescan_after ticks with nothing valued
+    rescan_after: int = 80
+    avoid_fill: float = 0.0     # explore: centre third filled above this by something NOT valued -> turn away
+                                # ("not interested"; 0 = off)
 
 
 @dataclass
@@ -250,6 +257,9 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
 
     search = p.search_dir if p.search_dir != "random" else ("left" if rng.random() < 0.5 else "right")
     ex_cmd, ex_hold, bumped, src = "forward", 0, False, None
+    unvalued = 0
+    if p.search == "explore" and p.scan_ticks > 0:  # look around before walking anywhere
+        bout, hard = [search] * p.scan_ticks, False
     EX_CMDS = ("left", "forward", "right")
 
     def turn_cmd():
@@ -375,7 +385,7 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
             if not bout:
                 hard = False
         elif valued:
-            src = "steer"
+            src, unvalued = "steer", 0
             share = 1.0 if parts is not None else feats[best].max()  # parts: nested things count as one
             if fills[best] * share > p.stop_frac:
                 bout, hard = ["forward"] * p.touch_ticks + arrive(t, here(best), False), True
@@ -391,7 +401,16 @@ def brain_loop(body: Body, brain, features_fn, n_ticks: int, on_event=None, lear
             else:
                 cmd = "left" if best == 0 else "right"
         elif p.search == "explore":
-            if bumped and src in ("explore", "bump"):  # walked into something: turn away 60-120 deg
+            unvalued += 1
+            if p.scan_ticks > 0 and unvalued >= p.rescan_after:
+                unvalued = 0
+                bout, hard = [search] * p.scan_ticks, False
+                cmd, src = bout.pop(0), "scan"
+            elif p.avoid_fill > 0 and fills[1] > p.avoid_fill and src in ("explore", "avoid"):
+                tc = "left" if rng.random() < 0.5 else "right"  # close to something it does not want
+                bout, hard = [tc] * int(rng.integers(6, 13)), False
+                cmd, src, ex_hold = bout.pop(0), "avoid", 0
+            elif bumped and src in ("explore", "bump"):  # walked into something: turn away 60-120 deg
                 tc = "left" if rng.random() < 0.5 else "right"
                 bout, hard = [tc] * int(rng.integers(6, 13)), True
                 cmd, src, ex_hold = bout.pop(0), "bump", 0
@@ -1302,7 +1321,12 @@ def walk_loop_params(**kw):
 
 
 WALK_PARAMS = dict(learn_mode="together", learn_on="every", learn_every=2, lost_ticks=10,
-                   search_dir="random", floor=0.015, rel_floor=0.05, see_scope="attended", switch_ends=True)
+                   search_dir="random", floor=0.015, rel_floor=0.05, see_scope="attended", switch_ends=True,
+                   touch_ticks=6,  # touch: nose forward until contact (3 stopped short of the rim)
+                   # wander (user's choice): look around first, then a brain-weighted random walk; turn away
+                   # from close things it does not value. Tuned on the real wiring, seeds 0-2 (see report).
+                   search="explore", scan_ticks=36, rescan_after=80, explore_gain=8.0, explore_fwd=0.3,
+                   explore_hold=2, avoid_fill=0.35)
 # The journey: data-driven, one line per room. Positions are rooms.json coordinates (dog starts
 # near (0, 0) facing +y; free working area x in [-0.9, 0.9], y in [-0.3, 1.4]); the sim works in
 # coordinates shifted by ROOM_OFFSET so the room is centred on (0, 0). Furniture is NOT rendered
